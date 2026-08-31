@@ -73,30 +73,41 @@ prot_mat_disc <- read.csv("prot_mat_fil_discovery.csv", row.names = 1)
 prot_mat_val <- read.csv("prot_mat_fil_validation.csv", row.names = 1)
 prot_mat_exval <- read.csv("prot_mat_fil_external_validation.csv", row.names = 1)
 
-
 annot_disc <- read.csv("annot_data_fil_discovery.csv", row.names = 1)
 annot_val <- read.csv("annot_data_fil_validation.csv", row.names = 1)
 annot_exval <- read.csv("annot_data_fil_external_validation.csv", row.names = 1)
 
-best_params_disc <- read.csv("best_params_discovery_cohort.csv") 
-best_params_disc <- best_params_disc[,-1]
-best_params_disc <- as.list(best_params_disc)
+limma_disc <- read.csv("limma_all3_discovery.csv", row.names = 1)
+limma_val <- read.csv("limma_all3_validation.csv", row.names = 1)
+limma_exval <- read.csv("limma_all3_externalvalidation.csv", row.names = 1)
 
-best_params_val <- read.csv("best_params_validation_cohort.csv") 
-best_params_val <- best_params_val[,-1]
-best_params_val <- as.list(best_params_val)
+prot2gene <- read.csv("prot2gene.csv", row.names = 1)
+```
+#selection of candidates
+```{r}
+candidates1 <- limma_disc %>%
+  filter(Contrast == "IKvIG") %>%
+  filter(Differentially_expressed) %>%
+  filter(logFC <= -0.8| logFC >= 0.8)
+candidates1 <- candidates1$Protein.Group
+#157
 
-best_params_exval <- read.csv("best_params_external_validation_cohort.csv") 
-best_params_exval <- best_params_exval[,-1]
-best_params_exval <- as.list(best_params_exval)
+candidates1_df <- data.frame(Protein.Group = candidates1)
+candidates1_df <- left_join(candidates1_df, prot2gene)
 
-overlap_08prots <- read.csv("overlap_08prots.csv", row.names = 1)
-overlap_08prots <- overlap_08prots$x
+candidates1_df <- left_join(candidates1_df, limma_disc[limma_disc$Contrast == "IKvIG",c(1,7)])
+
+#how many up
+nrow(candidates1_df %>% filter(logFC > 0))
+#48
+
+#how many down
+nrow(candidates1_df %>% filter(logFC < 0))
+#109
 ```
 #make panel combinations - 1x up and 1x down
 ```{r}
-#generate all combinations of 2 Protein.Group entries
-combinations <- combn(overlap_08prots, 2)
+combs1 <- combn(candidates1, 2) 
 
 #define a function to check the logFC condition
 check_logFC <- function(comb, df) {
@@ -104,16 +115,9 @@ check_logFC <- function(comb, df) {
   any(logFC_values > 0) && any(logFC_values < 0)
 }
 
-#load limma from discovery cohort
-limma_disc <- read.csv("limma_IK_IG_ZG_discovery_cohort.csv", row.names = 1)
-
-limma_disc_mod <- limma_disc %>%
-  filter(Contrast == "IKvIG") %>%
-  mutate(Protein.Group = sub(";.*", "", limma_disc$Protein.Group[limma_disc$Contrast == "IKvIG"]))
-
 # Filter combinations based on the logFC condition
-valid_combinations <- apply(combinations, 2, function(comb) {
-  if (check_logFC(comb, limma_disc_mod)) {
+valid_combs_disc <- apply(combs1, 2, function(comb) {
+  if (check_logFC(comb, limma_disc %>% filter(Contrast == "IKvIG"))) {
     return(comb)
   } else {
     return(NULL)
@@ -121,49 +125,64 @@ valid_combinations <- apply(combinations, 2, function(comb) {
 })
 
 # Remove NULL values and save as a list of vectors
-valid_combinations <- Filter(Negate(is.null), valid_combinations)
-valid_combinations <- lapply(valid_combinations, as.vector)
-
-#975 combinations (2-protein-panel) #80 overlap proteins
+valid_combs_disc <- Filter(Negate(is.null), valid_combs_disc)
+valid_combs_disc <- lapply(valid_combs_disc, as.vector)
+#5232 combinations
 ```
-#prepare matrices for classification model training
+#split cohort 1 into training/testing and CV folds
 ```{r}
-#make it a function 
-prepare_matrix <- function(prot_mat_fil_sparsred, annot_data_fil){
-  #transpose protein matrix after sample filtering but without normalization/scaling
-  classifier_mat <- as.data.frame(t(prot_mat_fil_sparsred))
+#prepare data
+model_mat <- prot_mat_disc[candidates1,annot_disc$sample_id[annot_disc$type != "ZG"]]
+model_mat <- as.data.frame(t(model_mat))
 
-  classifier_mat <- classifier_mat %>%
-    rownames_to_column("sample_id")
+model_mat$type <- annot_disc$type[annot_disc$type != "ZG"]
+model_mat$type <- factor(model_mat$type, levels = c("IG", "IK"))
 
-  classifier_mat$type <- annot_data_fil$type
+patient_groups <- annot_disc$patient_id[annot_disc$type != "ZG"]
 
-  #remove all ZG samples
-  classifier_mat <- classifier_mat %>%
-    filter(type != "ZG") %>%
-    column_to_rownames("sample_id")
+#patient-level information
+patient_df <- data.frame(
+  sample_id = rownames(model_mat),
+  patient_id = patient_groups)
 
-  classifier_mat$type <- factor(classifier_mat$type, levels = c("IG", "IK"))
+#split patients into training and testing
+set.seed(1234)
+inTrain <- createDataPartition(y = unique(patient_df$patient_id), p = 0.65, list = FALSE)
 
-  #need to remove the ; in the column names of the classifier_mat3
-  cols_mat <- colnames(classifier_mat)
-  cols_mat_mod <- sub(";.*", "", cols_mat)
+training_patients <- unique(patient_df$patient_id)[inTrain]
+testing_patients <- unique(patient_df$patient_id)[-inTrain]
 
-  classifier_mat_mod <- classifier_mat
-  colnames(classifier_mat_mod) <- cols_mat_mod
-  
-  return(classifier_mat_mod)
-}
+training_ids <- patient_df$sample_id[patient_df$patient_id %in% training_patients]
+testing_ids <- patient_df$sample_id[patient_df$patient_id %in% testing_patients]
 
-classifier_mat_disc <- prepare_matrix(prot_mat_disc, annot_disc)
-classifier_mat_val <- prepare_matrix(prot_mat_val, annot_val)
-classifier_mat_exval <- prepare_matrix(prot_mat_exval, annot_exval)
+sample_split_ratio <- length(training_ids)/nrow(model_mat)
 
+training <- model_mat[training_ids,]
+testing <- model_mat[testing_ids,]
 
-#selection of features
-prots_selection_mod <- sub(";.*", "", overlap_08prots)
+table(training$type)
+#IG IK 
+#32 19
+# = 63% IGs, 37% IKs
+
+table(testing$type)
+#IG IK 
+#16  6 
+# = 73% IGs, 27% IKs
+
+#patient_groups_training <- annot1$patient_id[annot1$sample_id %in% training_ids]
+
+#split training into 5 folds based on patients
+set.seed(123)
+folds <- groupKFold(patient_df$patient_id[patient_df$patient_id %in% training_patients], k = 5)
+
+#xgboost needs test indices
+folds_xgb <- lapply(folds, function(train_idx) {
+  setdiff(seq_len(nrow(training)), train_idx)
+  })
+
 ```
-#model training - functions
+#xgboost functions
 ```{r}
 #functions I need
 prep_df <- function(classifier_mat, prots_selection){
@@ -175,8 +194,9 @@ prep_df <- function(classifier_mat, prots_selection){
 
 
 #bayesian optimization with 5-fold cross-validation
-xgb_cv_bayes <- function(eta, max_depth, subsample, colsample_bytree, min_child_weight, gamma, alpha, lambda) {
-  
+xgb_cv_bayes <- function(eta, max_depth, subsample, colsample_bytree, min_child_weight, gamma, alpha, lambda,
+                         training, folds_xgb) {
+
   tryCatch({
     dtrain <- xgb.DMatrix(data = as.matrix(training[, -ncol(training)]), 
                           label = as.numeric(training$type) - 1)
@@ -198,15 +218,20 @@ xgb_cv_bayes <- function(eta, max_depth, subsample, colsample_bytree, min_child_
     cv_result <- xgb.cv(
       params = params,
       data = dtrain,
-      nrounds = 1000,
-      nfold = 5,
-      early_stopping_rounds = 50,
+      nrounds = 500,
+      folds = folds_xgb,
+      #nfold = 5,
+      early_stopping_rounds = 30,
       verbose = 0,
-      nthread = 20,
-      stratified = TRUE
+      nthread = 1,
+      #stratified = TRUE
     )
     
-    score <- max(cv_result$evaluation_log$test_auc_mean, na.rm = TRUE)  # Ensure no NA values in the score
+    score <- max(cv_result$evaluation_log$test_auc_mean, na.rm = TRUE)  #ensure no NA values in the score
+    
+    #if (is.na(score)) {
+    #  score <- -Inf  # If NA, assign a very low score to avoid errors
+    #}
     
     return(list(Score = score, Pred = 0))
     
@@ -216,19 +241,35 @@ xgb_cv_bayes <- function(eta, max_depth, subsample, colsample_bytree, min_child_
   })
 }
 
-#bayesian optimization function
-tune_xgboost_bayes <- function(training) {
+
+#bayesian optimization function with old parameters #BETTER
+tune_xgboost_bayes <- function(training, folds_xgb) {
   set.seed(1234)
   opt_res <- BayesianOptimization(
-    FUN = xgb_cv_bayes,
+    FUN = function(eta, max_depth, subsample,
+               colsample_bytree, min_child_weight,
+               gamma, alpha, lambda) {
+      xgb_cv_bayes(
+        eta = eta,
+        max_depth = max_depth,
+        subsample = subsample,
+        colsample_bytree = colsample_bytree,
+        min_child_weight = min_child_weight,
+        gamma = gamma,
+        alpha = alpha,
+        lambda = lambda,
+        training = training,
+        folds_xgb = folds_xgb
+        )
+      },
     bounds = list(
-      eta = c(0.001, 0.2),
-      max_depth = c(2L, 4L),
+      eta = c(0.001, 0.2), #0.001, 0.2
+      max_depth = c(2L, 4L), #2L, 4L
       subsample = c(0.8, 1.0),   
       colsample_bytree = c(0.8, 1),
-      min_child_weight = c(2L, 10L),
+      min_child_weight = c(2L, 10L), #2L, 10L
       gamma = c(0, 2), #bis 2 
-      alpha = c(0, 1),
+      alpha = c(0, 1), #bis 1
       lambda = c(1, 10) #bis 10 
     ),
     init_points = 5,
@@ -250,21 +291,18 @@ tune_xgboost_bayes <- function(training) {
     min_child_weight = as.integer(opt_res$Best_Par["min_child_weight"]),
     gamma = opt_res$Best_Par["gamma"],
     alpha = opt_res$Best_Par["alpha"],
-    lambda = opt_res$Best_Par["lambda"],
-    nthread = 96
+    lambda = opt_res$Best_Par["lambda"]
   )
   
   return(best_params)
 }
 
-
-#train XGBoost model without early stopping
 train_xgboost_model <- function(training, params) {
-  #prepare the training data
+  # Prepare the training data
   dtrain <- xgb.DMatrix(data = as.matrix(training[, -ncol(training)]), 
                         label = as.numeric(training$type) - 1)
   
-  #train the model without early stopping and no validation set
+  # Train the model without early stopping and no validation set
   model <- xgb.train(
     params = params,
     data = dtrain,
@@ -275,760 +313,1180 @@ train_xgboost_model <- function(training, params) {
   return(model)
 }
 
+```
+#loop through panel combinations - cohort 1
+```{r}
+plan(multisession, workers = 100)
 
-#evaluate model function
-evaluate_model <- function(model, test_data, prots_selection) {
-  #convert test data to DMatrix format for XGBoost
-  dtest <- xgb.DMatrix(data = as.matrix(test_data[, -ncol(test_data)]))
+
+#start the loop through combinations here
+results_list <- future_lapply(seq_along(valid_combs_disc), function(i) {
+
+  comb <- valid_combs_disc[[i]]
+  comb_name <- paste(comb, collapse = ",")
+
+  comb_mat <- prep_df(model_mat, comb)
+
+  # parameter tuning
+  training <- comb_mat[training_ids,]
+  testing <- comb_mat[testing_ids,]
   
-  #get predicted probabilities
-  pred_probs <- predict(model, dtest)
+  params <- tune_xgboost_bayes(training, folds_xgb)
+
+  xgb_model <- train_xgboost_model(training, params)
+
+  #evaluate the model on the test data
+  dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
   
-  #ensure that the length of predictions matches the number of actual labels
-  if (length(pred_probs) != nrow(test_data)) {
-    stop("Number of predictions does not match the number of rows in test_data.")
-  }
+  #predicted probabilities
+  pred_probs <- predict(xgb_model, dtest)
   
-  #compute ROC to get the best threshold using Youden's index
-  roc_obj <- roc(response = as.numeric(test_data$type) - 1, predictor = pred_probs)
+  #compute ROC, 95% CI, and the best threshold using Youden's index
+  roc_obj <- roc(as.numeric(testing$type) - 1, pred_probs, quiet = TRUE, ci = TRUE)
+  #roc_obj$ci
+
+  ci_obj <- ci.se(roc_obj, specificities = seq(0, 1, l = 25))
+  ci_df <- data.frame(x = as.numeric(rownames(ci_obj)),
+                     lower = ci_obj[, 1],
+                     upper = ci_obj[, 3])
+
   best_threshold <- coords(roc_obj, "best", ret = "threshold", best.method = "youden")
   best_threshold <- best_threshold[1,1]
-  
+
   #classify based on best threshold
   pred_class <- ifelse(pred_probs > best_threshold, "IK", "IG")
+  pred_class <- factor(pred_class, levels = levels(testing$type))
+  conf_matrix <- confusionMatrix(pred_class, testing$type, positive = "IK")
+
+  pr_obj <- pr.curve(scores.class0 = pred_probs, 
+                     weights.class0 = as.numeric(testing$type)-1, 
+                     curve = TRUE)
   
-  #convert predictions to factor with the same levels as test_data$type
-  pred_class <- factor(pred_class, levels = levels(test_data$type))
+  brier_score <- BrierScore(
+    z = cbind(`0` = 1 - pred_probs, `1` = pred_probs),
+    class = as.numeric(testing$type) - 1
+    )
+
+  # return everything
+  list(
+    comb = comb_name,
+    auc = roc_obj$auc,
+    ci_lower = roc_obj$ci[1],
+    ci_upper = roc_obj$ci[3],
+    params = params,
+    roc_obj = roc_obj,
+    ci_df = ci_df,
+    threshold = best_threshold, 
+    pr_obj = pr_obj,
+    pr_auc_int = pr_obj$auc.integral,
+    pr_auc_dg = pr_obj$auc.davis.goadrich,
+    conf_mat = conf_matrix,
+    brier_score = brier_score
+    )
+  },
+  future.seed = 1234
+)
+
+
+saveRDS(results_list, "files\\results_list_cohort1.RDS")
+
+# dataframe
+results_df <- do.call(rbind, lapply(results_list, function(x) {
+  data.frame(
+    comb = x$comb,
+    auc = x$auc,
+    ci_lower = x$ci_lower,
+    ci_upper = x$ci_upper,
+    pr_auc_int = x$pr_auc_int,
+    pr_auc_dg = x$pr_auc_dg,
+    brier_score = x$brier_score
+  )
+}))
+
+results_df <- results_df %>%
+  mutate(prot1 = gsub(",.*", "", comb)) %>%
+  mutate(prot2 = gsub(".*,", "", comb))
+
+results_df <- left_join(results_df, prot2gene, by = c("prot1" = "Protein.Group"))
+colnames(results_df)[10] <- "gene1"
+results_df <- left_join(results_df, prot2gene, by = c("prot2" = "Protein.Group"))
+colnames(results_df)[11] <- "gene2"
+
+# parameter list (same structure as before)
+params_list <- lapply(results_list, function(x) x$params)
+names(params_list) <- sapply(results_list, function(x) x$comb)
+
+# roc_obj list
+roc_list <- lapply(results_list, function(x) x$roc_obj)
+names(roc_list) <- sapply(results_list, function(x) x$comb)
+
+ci_dfs <- lapply(results_list, function(x) x$ci_df)
+names(ci_dfs) <- sapply(results_list, function(x) x$comb)
+
+# pr_obj list
+pr_list <- lapply(results_list, function(x) x$pr_obj)
+names(pr_list) <- sapply(results_list, function(x) x$comb)
+
+
+saveRDS(results_df, "files\\results_df_cohort1.RDS")
+saveRDS(params_list, "files\\params_list_cohort1.RDS")
+saveRDS(roc_list, "files\\roc_list_cohort1.RDS")
+saveRDS(ci_dfs, "files\\ci_dfs_cohort1.RDS")
+saveRDS(pr_list, "files\\pr_list_cohort1.RDS")
+
+write.csv(results_df, "files\\results_df_cohort1.csv")
+
+```
+#permutation testing
+```{r}
+#train model using the stored params on the same data as before
+#test on shuffled testing labels
+#report auc
+
+results <- future_lapply(names(params_list), FUN = function(comb_name) {
+
+    comb <- unlist(str_split(comb_name, pattern = ","))
+
+    comb_mat <- prep_df(model_mat, comb)
+
+    training <- comb_mat[training_ids, ]
+    testing  <- comb_mat[testing_ids, ]
+
+    labels_org <- testing$type
+
+    params <- params_list[[comb_name]]
+
+    xgb_model <- train_xgboost_model(training, params)
+
+    dtest <- xgb.DMatrix(
+      data = as.matrix(testing[, -ncol(testing)])
+    )
+
+    pred_probs <- predict(xgb_model, dtest)
+
+    auc_vec <- numeric(10000)
+
+    for (i in seq_len(10000)) {
+
+      labels_permut <- sample(labels_org)
+
+      roc_obj <- roc(
+        response = as.numeric(labels_permut) - 1,
+        predictor = pred_probs,
+        quiet = TRUE
+      )
+
+      auc_vec[i] <- as.numeric(roc_obj$auc)
+    }
+
+    auc_vec
+  },
+  future.seed = 1234
+)
+
+# Convert list of vectors to data.frame
+auc_permut1 <- as.data.frame(do.call(cbind, results))
+colnames(auc_permut1) <- names(params_list)
+
+write.csv(auc_permut1, "files\\auc_permut1.csv")
+
+#p-value calculation
+#p-value = how many greater than the original auc / 10000
+n_permut <- 10000
+
+p_vals1 <- data.frame(comb = colnames(auc_permut1), p_val = NA)
+
+for (comb in colnames(auc_permut1)) {
+  org_auc <- results_df[results_df$comb == comb,"auc"]
+  n_greater <- sum(auc_permut1[,comb] >= org_auc, na.rm = TRUE)
+  p_val <- n_greater/n_permut
+  p_vals1[p_vals1$comb == comb,"p_val"] <- p_val
+}
+
+p_vals1 <- p_vals1 %>%
+  mutate(p_val_adj = p.adjust(p_val, method = "BH"))
+
+results_df <- left_join(results_df, p_vals1)
+
+valid_combs_disc_for2_p <- results_df[results_df$auc >= 0.85 & 
+                                        results_df$p_val_adj <= 0.05,]$comb
+#1484
+
+results_df <- results_df %>%
+  mutate(sig_adj_p = ifelse(p_val_adj <= 0.05, "yes", "no"))
+
+ggplot(results_df, aes(x = auc, fill = sig_adj_p)) +
+  geom_histogram(binwidth = 0.01) +
+  #geom_boxplot(fill = "#e39a34") +
+  #geom_beeswarm(method = "center", cex = 0.9, size = 0.01) +
+  #geom_vline(xintercept = 0.85, linetype = "dashed") + 
+  geom_rect(aes(xmin = 0.85, xmax = 1, ymin = 0, ymax = 220), color = "black", fill = NA,
+            linetype = "dashed") +
+  labs(x = "ROC-AUC", y = "Count") + 
+  theme_manuscript +
+  scale_x_continuous(limits = c(0,1.01), breaks = c(0, 0.5, 1)) +
+  scale_fill_manual(values = c("yes" = "#e39a34", "no" = "grey60"))
+```
+#split cohort 2 into training/testing and CV folds
+```{r}
+#prepare data
+model_mat2 <- prot_mat_val[candidates1,annot_val$sample_id[annot_val$type != "ZG"]]
+model_mat2 <- as.data.frame(t(model_mat2))
+
+model_mat2$type <- annot_val$type[annot_val$type != "ZG"]
+model_mat2$type <- factor(model_mat2$type, levels = c("IG", "IK"))
+
+patient_groups2 <- annot_val$patient_id[annot_val$type != "ZG"]
+
+#patient-level information
+patient_df2 <- data.frame(
+  sample_id = rownames(model_mat2),
+  patient_id = patient_groups2)
+
+#split patients into training and testing
+set.seed(1234)
+inTrain <- createDataPartition(y = unique(patient_df2$patient_id), p = 0.65, list = FALSE)
+
+training_patients2 <- unique(patient_df2$patient_id)[inTrain]
+testing_patients2 <- unique(patient_df2$patient_id)[-inTrain]
+
+training_ids2 <- patient_df2$sample_id[patient_df2$patient_id %in% training_patients2]
+testing_ids2 <- patient_df2$sample_id[patient_df2$patient_id %in% testing_patients2]
+
+sample_split_ratio <- length(training_ids2)/nrow(model_mat2)
+
+training2 <- model_mat2[training_ids2,]
+testing2 <- model_mat2[testing_ids2,]
+
+table(training2$type)
+#IG IK 
+#34 18
+# = 65% IGs, 35% IKs
+
+table(testing2$type)
+#IG IK 
+#16 12 
+# = 57% IGs, 43% IKs
+
+
+#split training into 5 folds based on patients
+set.seed(123)
+folds2 <- groupKFold(patient_df2$patient_id[patient_df2$patient_id %in% training_patients2], k = 5)
+
+#xgboost needs test indices
+folds_xgb2 <- lapply(folds2, function(train_idx) {
+  setdiff(seq_len(nrow(training2)), train_idx)
+  })
+```
+#loop through panel combinations - cohort 2
+```{r}
+results_list <- future_lapply(seq_along(valid_combs_disc_for2_p), function(i) {
+
+  comb <- valid_combs_disc_for2_p[[i]]
+  comb_name <- paste(comb, collapse = ",")
+
+  #comb_mat <- prep_df(model_mat2, comb)
   
-  #ensure that pred_class and test_data$type have the same length
-  if (length(pred_class) != length(test_data$type)) {
-    stop("The length of predicted classes does not match the actual classes.")
+  comb_mat <- tryCatch(
+    prep_df(model_mat2, comb),
+    error = function(e) {
+      message("Skipping combination ", i, " due to tuning error: ", e$message)
+      return(NULL)
+    }
+  )
+  
+  if (is.null(comb_mat)) {
+    return(NULL)
+  }
+
+  # parameter tuning
+  #training <- comb_mat[training_ids2,]
+  #testing <- comb_mat[testing_ids2,]
+  
+  training <- tryCatch(
+    comb_mat[training_ids2,],
+    error = function(e) {
+      message("Skipping combination ", i, " due to tuning error: ", e$message)
+      return(NULL)
+    }
+  )
+  
+  if (is.null(training)) {
+    return(NULL)
   }
   
-  #create confusion matrix
-  conf_matrix <- confusionMatrix(pred_class, test_data$type, positive = "IK")
+  testing <- tryCatch(
+    comb_mat[testing_ids2,],
+    error = function(e) {
+      message("Skipping combination ", i, " due to tuning error: ", e$message)
+      return(NULL)
+    }
+  )
   
-  #return evaluation metrics
-  return(list(
-    Proteins = length(prots_selection),
-    Acc = conf_matrix$overall["Accuracy"],
-    Sens = conf_matrix$byClass["Sensitivity"],
-    Spec = conf_matrix$byClass["Specificity"],
-    AUC = auc(roc_obj),
-    Best_Threshold = best_threshold,
-    prots_selection = paste(prots_selection, collapse = ",")
-  ))
-}
-
-```
-#train classifiers on all panels - discovery and validation cohort
-```{r}
-#discovery cohort
-
-#make an empty list to store the results
-panel_results_disc <- list()
-
-#loop through each valid combination and execute the make_model function
-for (i in seq_along(valid_combinations)) {
+  if (is.null(testing)) {
+    return(NULL)
+  }
   
-  print(length(panel_results_disc))
-  comb <- valid_combinations[[i]]
+
+  params <- tryCatch(
+    tune_xgboost_bayes(training, folds_xgb2),
+    error = function(e) {
+      message("Skipping combination ", i, " due to tuning error: ", e$message)
+      return(NULL)
+    }
+    )
+
+  if (is.null(params)) {
+    return(NULL)
+  }
   
-  #prepare data
-  dataML <- prep_df(classifier_mat_disc, comb)
+  #params <- tune_xgboost_bayes(training, folds_xgb)
 
-  #split data into training and testing (no need for validation set)
-  set.seed(1234)
-  inTrain <- createDataPartition(y = dataML$type, p = 0.70, list = FALSE)
-  training <- dataML[inTrain,]
-  testing <- dataML[-inTrain,]
-
-  #train the final model with the best hyperparameters
-  xgb_model <- train_xgboost_model(training, best_params_disc)
+  xgb_model <- train_xgboost_model(training, params)
 
   #evaluate the model on the test data
-  result <- evaluate_model(xgb_model, testing, comb)
-  
-  panel_results_disc[[i]] <- result
-
-}
-
-panel_results_disc <- do.call(rbind, lapply(panel_results_disc, as.data.frame))
-
-
-#same for validation cohort
-
-#make an empty list to store the results
-panel_results_val <- list()
-
-#loop through each valid combination and execute the make_model function
-for (i in seq_along(valid_combinations)) {
-  
-  print(length(panel_results_val))
-  comb <- valid_combinations[[i]]
-  
-  #prepare data
-  dataML <- prep_df(classifier_mat_val, comb)
-
-  #split data into training and testing (no need for validation set)
-  set.seed(1234)
-  inTrain <- createDataPartition(y = dataML$type, p = 0.70, list = FALSE)
-  training <- dataML[inTrain,]
-  testing <- dataML[-inTrain,]
-
-  #train the final model with the best hyperparameters
-  xgb_model <- train_xgboost_model(training, best_params_val)
-
-  #evaluate the model on the test data
-  result <- evaluate_model(xgb_model, testing, comb)
-  
-  panel_results_val[[i]] <- result
-
-}
-
-panel_results_val <- do.call(rbind, lapply(panel_results_val, as.data.frame))
-```
-#overlap of panels 
-```{r}
-panel_results_disc <- panel_results_disc %>%
-  mutate(above90 = ifelse(round(AUC, digits = 2) >= 0.90, "yes", "no"))
-
-panel_results_val <- panel_results_val %>%
-  mutate(above90 = ifelse(round(AUC, digits = 2) >= 0.90, "yes", "no"))
-
-panel_selection <- intersect(panel_results_disc[panel_results_disc$above90 == "yes",]$prots_selection,
-                            panel_results_val[panel_results_val$above90 == "yes",]$prots_selection)
-#51 panels with AUC >= 0.90 in both  
-
-panel_selection_info <- data.frame(panel = panel_selection)
-
-panel_selection_info <- panel_selection_info %>%
-  mutate(prot1 = sub(",.*", "", panel)) %>%
-  mutate(prot2 = sub(".*,", "", panel))
-
-prot2gene <- read.csv("prot2gene.csv", row.names = 1)
-
-panel_selection_info <- left_join(panel_selection_info, prot2gene, by = c("prot1" = "Protein.Group"))
-colnames(panel_selection_info)[4] <- "gene1"
-
-panel_selection_info <- left_join(panel_selection_info, prot2gene, by = c("prot2" = "Protein.Group"))
-colnames(panel_selection_info)[5] <- "gene2"
-
-#get ROC and AUC data for these and plot together
-
-#discovery cohort
-roc_df_list_disc <- list()
-auc_values_disc <- c()
-
-#now loop
-for (panel in panel_selection) {
-  print(length(auc_values_disc)+1)
-  
-  #split the panel into a vector of ids
-  comb <- unlist(strsplit(panel, ","))
-  
-  #prepare data
-  dataML <- prep_df(classifier_mat_disc, comb)
-
-  #split data into training and testing (no need for validation set)
-  set.seed(1234)
-  inTrain <- createDataPartition(y = dataML$type, p = 0.70, list = FALSE)
-  training <- dataML[inTrain,]
-  testing <- dataML[-inTrain,]
-
-  #train the final model with the best hyperparameters
-  xgb_model <- train_xgboost_model(training, best_params_disc)
- 
-  #evaluate the model on the test data - same code as in evaluate_model() function
-  #convert test data to DMatrix format for XGBoost
   dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
   
-  #get predicted probabilities
+  #predicted probabilities
   pred_probs <- predict(xgb_model, dtest)
   
-  #compute ROC to get the best threshold using Youden's index
-  roc_obj <- roc(response = as.numeric(testing$type) - 1, predictor = pred_probs)
+  #compute ROC, 95% CI, and the best threshold using Youden's index
+  roc_obj <- roc(as.numeric(testing$type) - 1, pred_probs, quiet = TRUE, ci = TRUE)
+  #roc_obj$ci
+
+  ci_obj <- ci.se(roc_obj, specificities = seq(0, 1, l = 25))
+  ci_df <- data.frame(x = as.numeric(rownames(ci_obj)),
+                     lower = ci_obj[, 1],
+                     upper = ci_obj[, 3])
+
+  best_threshold <- coords(roc_obj, "best", ret = "threshold", best.method = "youden")
+  best_threshold <- best_threshold[1,1] 
+
+  #classify based on best threshold
+  pred_class <- ifelse(pred_probs > best_threshold, "IK", "IG")
+  pred_class <- factor(pred_class, levels = levels(testing$type))
+  conf_matrix <- confusionMatrix(pred_class, testing$type, positive = "IK")
+
+  pr_obj <- pr.curve(scores.class0 = pred_probs, 
+                     weights.class0 = as.numeric(testing$type)-1, 
+                     curve = TRUE)
   
-  # Create a data frame for ggplot
-  roc_data <- data.frame(
-    Sens = roc_obj[["sensitivities"]],
-    Spec = roc_obj[["specificities"]])
-  roc_data$SpecNeg <- 1- roc_data$Spec
-  roc_data <- roc_data[order(abs(roc_data$Sens), decreasing = FALSE), ]
-  auc_value <- roc_obj[["auc"]]
-  
-  #append the data frame and AUC to their respective lists
-  roc_df_list_disc[[length(roc_df_list_disc) + 1]] <- roc_data
-  auc_values_disc <- c(auc_values_disc, auc_value)
-}
+  brier_score <- BrierScore(
+    z = cbind(`0` = 1 - pred_probs, `1` = pred_probs),
+    class = as.numeric(testing$type) - 1
+    )
 
-#add the "panel" column to each data frame in results_df_list
-for (i in seq_along(roc_df_list_disc)) {
-    roc_df_list_disc[[i]]$panel <- panel_selection[i]
-}
-
-#combine all data frames in the list into a single data frame
-roc_df_disc <- bind_rows(roc_df_list_disc)
-
-roc_df_disc$cohort <- "Discovery cohort"
-
-#create a data frame for AUC values
-auc_df_disc <- data.frame(auc = auc_values_disc)
-auc_df_disc <- auc_df_disc %>%
-  mutate(panel = panel_selection)
+  # return everything
+  list(
+    comb = comb_name,
+    auc = roc_obj$auc,
+    ci_lower = roc_obj$ci[1],
+    ci_upper = roc_obj$ci[3],
+    params = params,
+    roc_obj = roc_obj,
+    ci_df = ci_df,
+    threshold = best_threshold, 
+    pr_obj = pr_obj,
+    pr_auc_int = pr_obj$auc.integral,
+    pr_auc_dg = pr_obj$auc.davis.goadrich,
+    conf_mat = conf_matrix,
+    brier_score = brier_score
+    )
+  },
+  future.seed = 1234
+)
 
 
+saveRDS(results_list, "files\\results_list_cohort2.RDS")
 
-#same with validation cohort
-roc_df_list_val <- list()
-auc_values_val <- c()
+# dataframe
+results_df2 <- do.call(rbind, lapply(results_list, function(x) {
+  data.frame(
+    comb = x$comb,
+    auc = x$auc,
+    ci_lower = x$ci_lower,
+    ci_upper = x$ci_upper,
+    pr_auc_int = x$pr_auc_int,
+    pr_auc_dg = x$pr_auc_dg,
+    brier_score = x$brier_score
+  )
+}))
 
-#now loop
-for (panel in panel_selection) {
-  print(length(auc_values_val)+1)
-  
-  #split the panel into a vector of ids
-  comb <- unlist(strsplit(panel, ","))
-  
-  #prepare data
-  dataML <- prep_df(classifier_mat_val, comb)
+results_df2 <- results_df2 %>%
+  mutate(prot1 = gsub(",.*", "", comb)) %>%
+  mutate(prot2 = gsub(".*,", "", comb))
 
-  #split data into training and testing (no need for validation set)
-  set.seed(1234)
-  inTrain <- createDataPartition(y = dataML$type, p = 0.70, list = FALSE)
-  training <- dataML[inTrain,]
-  testing <- dataML[-inTrain,]
+results_df2 <- left_join(results_df2, prot2gene, by = c("prot1" = "Protein.Group"))
+colnames(results_df2)[10] <- "gene1"
+results_df2 <- left_join(results_df2, prot2gene, by = c("prot2" = "Protein.Group"))
+colnames(results_df2)[11] <- "gene2"
 
-  #train the final model with the best hyperparameters
-  xgb_model <- train_xgboost_model(training, best_params_val)
- 
-  #evaluate the model on the test data - same code as in evaluate_model() function
-  #convert test data to DMatrix format for XGBoost
-  dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
-  
-  #get predicted probabilities
-  pred_probs <- predict(xgb_model, dtest)
-  
-  #compute ROC to get the best threshold using Youden's index
-  roc_obj <- roc(response = as.numeric(testing$type) - 1, predictor = pred_probs)
-  
-  # Create a data frame for ggplot
-  roc_data <- data.frame(
-    Sens = roc_obj[["sensitivities"]],
-    Spec = roc_obj[["specificities"]])
-  roc_data$SpecNeg <- 1- roc_data$Spec
-  roc_data <- roc_data[order(abs(roc_data$Sens), decreasing = FALSE), ]
-  auc_value <- roc_obj[["auc"]]
-  
-  #append the data frame and AUC to their respective lists
-  roc_df_list_val[[length(roc_df_list_val) + 1]] <- roc_data
-  auc_values_val <- c(auc_values_val, auc_value)
-}
+# parameter list (same structure as before)
+params_list <- lapply(results_list, function(x) x$params)
+names(params_list) <- sapply(results_list, function(x) x$comb)
 
-# Add the "panel" column to each DataFrame in results_df_list
-for (i in seq_along(roc_df_list_val)) {
-    roc_df_list_val[[i]]$panel <- panel_selection[i]
-}
+# roc_obj list
+roc_list <- lapply(results_list, function(x) x$roc_obj)
+names(roc_list) <- sapply(results_list, function(x) x$comb)
 
-# Combine all data frames in the list into a single data frame
-roc_df_val <- bind_rows(roc_df_list_val)
+ci_dfs <- lapply(results_list, function(x) x$ci_df)
+names(ci_dfs) <- sapply(results_list, function(x) x$comb)
 
-roc_df_val$cohort <- "Validation cohort"
-
-#create a data frame for AUC values
-auc_df_val <- data.frame(auc = auc_values_val)
-auc_df_val <- auc_df_val %>%
-  mutate(panel = panel_selection)
-
-#roc_df_val <- left_join(roc_df_val, auc_df_val)
-
-#colnames(roc_df_val)[6] <- "auc_val"
-
-#plot together
-roc_df_joint <- rbind(roc_df_disc, roc_df_val)
-
-roc_df_joint <- left_join(roc_df_joint, auc_df_disc)
-colnames(roc_df_joint)[6] <- "auc_disc"
-
-roc_df_joint <- left_join(roc_df_joint, auc_df_val)
-colnames(roc_df_joint)[7] <- "auc_val"
-
-roc_df_joint <- left_join(roc_df_joint, panel_selection_info)
-
-roc_df_joint$panel_genes <- paste(roc_df_joint$gene2, roc_df_joint$gene1, sep = " + ")
+# pr_obj list
+pr_list <- lapply(results_list, function(x) x$pr_obj)
+names(pr_list) <- sapply(results_list, function(x) x$comb)
 
 
-ggplot(roc_df_joint, aes(x = SpecNeg, y = Sens, color = cohort)) +
-  geom_step(data = roc_df_joint %>% filter(cohort == "Validation cohort"), 
-             aes(x = SpecNeg, y = Sens, color = cohort), size = 1) + #background layer
-  geom_step(data = roc_df_joint %>% filter(cohort == "Discovery cohort"), 
-             aes(x = SpecNeg, y = Sens, color = cohort), size = 1) +    #foreground layer
-  geom_text(aes(x = 0.65, y = 0.40, label = paste("AUC =", sprintf("%.2f", auc_disc)), fontface = "bold"),
-            color = "#e39a34", size = 4) +
-  geom_text(aes(x = 0.65, y = 0.15, label = paste("AUC =", sprintf("%.2f", auc_val)), fontface = "bold"),
-            color = "#31586d", size = 4) +
-  facet_wrap(vars(panel_genes), scales = "fixed", ncol = 9) +
-  labs(x = "1 - Specificity",
-       y = "Sensitivity") +
-  scale_x_continuous(breaks = c(0, 0.5, 1)) +
-  scale_y_continuous(breaks = c(0, 0.5, 1)) +
-  theme_manuscript +
-  theme(strip.text = element_text(size = 10, color = "black", face = "plain"),
-        legend.position = "right") +
-  scale_color_manual(values = c("Discovery cohort" = "#e39a34", "Validation cohort" = "#31586d"))
-#ggsave("ROC_51panels_over_90_NEW.png", units = "cm", width = 36, height = 16, dpi = 600)
+saveRDS(results_df2, "files\\results_df_cohort2.RDS")
+saveRDS(params_list, "files\\params_list_cohort2.RDS")
+saveRDS(roc_list, "files\\roc_list_cohort2.RDS")
+saveRDS(ci_dfs, "files\\ci_dfs_cohort2.RDS")
+saveRDS(pr_list, "files\\pr_list_cohort2.RDS")
+
+write.csv(results_df2, "files\\results_df_cohort2.csv")
 
 ```
-#proteins within 51 panels
+#permutation testing
 ```{r}
-panel_selection_prots <- unique(c(panel_selection_info$prot1, panel_selection_info$prot2))
+#train model using the stored params on the same data as before
+#test on shuffled testing labels
+#report auc
 
-#bubble plot with logFCs in discovery and validation cohort
+results <- future_lapply(names(params_list), FUN = function(comb_name) {
 
-#load limma from validation cohort
-limma_val <- read.csv("limma_IK_IG_ZG_validation_cohort.csv", row.names = 1)
+    comb <- unlist(str_split(comb_name, pattern = ","))
 
-to_dot_disc <- limma_disc %>%
-  filter(Protein.Group %in% panel_selection_prots) %>%
+    comb_mat <- prep_df(model_mat2, comb)
+
+    training <- comb_mat[training_ids2, ]
+    testing  <- comb_mat[testing_ids2, ]
+
+    labels_org <- testing$type
+
+    params <- params_list[[comb_name]]
+
+    xgb_model <- train_xgboost_model(training, params)
+
+    dtest <- xgb.DMatrix(
+      data = as.matrix(testing[, -ncol(testing)])
+    )
+
+    pred_probs <- predict(xgb_model, dtest)
+
+    auc_vec <- numeric(10000)
+
+    for (i in seq_len(10000)) {
+
+      labels_permut <- sample(labels_org)
+
+      roc_obj <- roc(
+        response = as.numeric(labels_permut) - 1,
+        predictor = pred_probs,
+        quiet = TRUE
+      )
+
+      auc_vec[i] <- as.numeric(roc_obj$auc)
+    }
+
+    auc_vec
+  },
+  future.seed = 1234
+)
+
+# Convert list of vectors to data.frame
+auc_permut2 <- as.data.frame(do.call(cbind, results))
+colnames(auc_permut2) <- names(params_list)
+
+write.csv(auc_permut2, "files\\auc_permut2.csv")
+
+#p-value calculation
+n_permut <- 10000
+
+p_vals2 <- data.frame(comb = colnames(auc_permut2), p_val = NA)
+
+for (comb in colnames(auc_permut2)) {
+  org_auc <- results_df2[results_df2$comb == comb,"auc"]
+  n_greater <- sum(auc_permut2[,comb] >= org_auc, na.rm = TRUE)
+  p_val <- n_greater/n_permut
+  p_vals2[p_vals2$comb == comb,"p_val"] <- p_val
+}
+
+p_vals2 <- p_vals2 %>%
+  mutate(p_val_adj = p.adjust(p_val, method = "BH"))
+
+results_df2 <- left_join(results_df2, p_vals2)
+
+valid_combs_disc_for3_p <- results_df2[results_df2$auc >= 0.85 &
+                                        results_df2$p_val_adj <= 0.05,]$comb
+#64
+```
+#proteins across good performing panels
+```{r}
+prots_good <- unique(c(results_df2[results_df2$auc >= 0.85 &
+                                     results_df2$p_val_adj <= 0.05,"prot1"],
+                       results_df2[results_df2$auc >= 0.85 &
+                                     results_df2$p_val_adj <= 0.05,"prot2"]))
+panels_good <- results_df2[results_df2$auc >= 0.85 &
+                             results_df2$p_val_adj <= 0.05,"comb"]
+
+#52 prots
+#64 panels
+
+to_dot_2023 <- limma_disc %>%
   filter(Contrast == "IKvIG") %>%
-  mutate(direction = ifelse(logFC > 0, "up", "down"))
+  filter(Protein.Group %in% prots_good) %>%
+  mutate(direction = ifelse(logFC > 0, "up", "down")) %>%
+  mutate(cohort = "Discovery")
 
-to_dot_val <- limma_val %>%
-  filter(Protein.Group %in% panel_selection_prots) %>%
+to_dot_2024 <- limma_val %>%
   filter(Contrast == "IKvIG") %>%
-  mutate(direction = ifelse(logFC > 0, "up", "down"))
+  filter(Protein.Group %in% prots_good) %>%
+  mutate(direction = ifelse(logFC > 0, "up", "down")) %>%
+  mutate(cohort = "Validation")
 
+to_dot_joint <- rbind(to_dot_2023, to_dot_2024)
 
-to_dot_disc <- to_dot_disc %>%
-  mutate(cohort = "Discovery cohort")
+to_dot_joint <- to_dot_joint %>%
+  mutate(col = case_when(Differentially_expressed ~ cohort,
+                         Differentially_expressed == FALSE ~ "z"))
 
-to_dot_val <- to_dot_val %>%
-  mutate(cohort = "Validation cohort")
+prots_good_up <- to_dot_2023[to_dot_2023$logFC > 0,"Protein.Group"]
+#13
+prots_good_down <- to_dot_2023[to_dot_2023$logFC < 0,"Protein.Group"]
+#39
 
-to_dot_joint <- rbind(to_dot_disc[,c(1,5,7,9,16)], to_dot_val[,c(1,5,7,9,17)])
+#add a rank for sorted plotting
+to_dot_rank <- to_dot_2023[,c(1,9)]
+to_dot_rank <- left_join(to_dot_rank, to_dot_2024[,c(1,9)], by = c("Genes" = "Genes"))
+to_dot_rank <- to_dot_rank %>%
+  mutate(avg_logFC = (logFC.x + logFC.y)/2) %>%
+  arrange(-avg_logFC) %>%
+  mutate(rank = row_number())
+to_dot_rank <- to_dot_rank[,c(2,5)]
 
-to_dot_joint$Genes <- factor(to_dot_joint$Genes,
-                             levels = c("TMPRSS11B","TACSTD2","SPINT1","SLPI","SERPINB5","RPS26","RPS23","RPL31","PAM","MMP12",
-                                        "MAL2","LPO","LAMC2","LAMA3","GRN","GALNT5","FCGBP","FAT2","ASS1","ANXA8","ALDH3A1",
-                                        "UBE2V2","SH3BGRL","PGLYRP1","PEAK3","GRB2","GMFG","GLRX","CAT"))
+to_dot_joint <- left_join(to_dot_joint, to_dot_rank)
 
-ggplot(to_dot_joint, aes(x = logFC, y = Genes)) + 
-  geom_point(aes(color = cohort, size = -log10(adj.P.Val))) +
-  geom_vline(xintercept = 0, linetype = "solid", color = "gray20", linewidth = 0.5) +
-  labs(x = "Log2 FC", y = "", size = "-Log10\nadj. p-value", color = "") +
-  facet_wrap(. ~ cohort) +
+ggplot(to_dot_joint, 
+       aes(x = reorder(Genes, rank), y = logFC)) + 
+  geom_point(aes(color = col, size = -log10(adj.P.Val)), alpha = 0.9) +
+  geom_hline(yintercept = 0, linetype = "solid", color = "gray20", linewidth = 0.5) +
+  labs(y = "Log2 FC", x = "", size = "-Log10\nadj. p-value", color = "Cohort") +
   theme_manuscript +
-  theme(legend.position = "right",
-        panel.grid.major.y = element_line(color = "grey80", linewidth = 0.5),
-        panel.grid.major.x = element_blank(),
-        legend.title = element_text(size = 10, color = "black")) +
-  scale_color_manual(values = c("Discovery cohort" = "#e39a34", "Validation cohort" = "#31586d"))
+  theme(
+    axis.text.x = element_text(size = 10, color = "black", angle = 90, hjust = 1),
+    axis.ticks.x = element_blank(),
+    legend.position = "right",
+    panel.grid.major.x = element_line(color = "grey80", linewidth = 0.5),
+    panel.grid.major.y = element_blank(),
+    legend.title = element_text(size = 10, color = "black")) +
+  scale_color_manual(values = c("Discovery" = "#e39a34", "Validation" = "#31586d",
+                                "z" = "grey80"))
 
-
-#heatmap 
-
-#protein-wise z-score within each cohort separately, then join
-sample_ids_IKIG_disc <- annot_disc[annot_disc$type != "ZG",]$sample_id
-to_heat_disc <- t(scale(t(prot_mat_disc[panel_selection_prots,sample_ids_IKIG_disc]), center = TRUE, scale = TRUE))
-
-sample_ids_IKIG_val <- annot_val[annot_val$type != "ZG",]$sample_id
-to_heat_val <- t(scale(t(prot_mat_val[panel_selection_prots,sample_ids_IKIG_val]), center = TRUE, scale = TRUE))
-
-to_heat_joint <- cbind(to_heat_disc, to_heat_val)
-
-to_heat_joint <- as.data.frame(to_heat_joint) %>%
-  rownames_to_column("Protein.Group")
-
-to_heat_joint <- left_join(to_heat_joint, prot2gene)
-
-to_heat_joint <- to_heat_joint %>%
-  column_to_rownames("Genes")
-
-min(to_heat_joint[,2:length(to_heat_joint)], na.rm = T)
-max(to_heat_joint[,2:length(to_heat_joint)], na.rm = T)
-
-panel_colors <- colorRamp2(c(-4.0, -1.0, -0.5, 0, 0.5, 1.0, 4.0),
-                             c("#134688",
-                               "#74add1",  
-                               "#abd9e9",
-                               "white",
-                               "#fdae61",
-                               "#f46d43",
-                               "#a50026"))
-
-sample_ids_IG <- c(annot_disc[annot_disc$type == "IG",]$sample_id, annot_val[annot_val$type == "IG",]$sample_id)
-sample_ids_IK <- c(annot_disc[annot_disc$type == "IK",]$sample_id, annot_val[annot_val$type == "IK",]$sample_id)
-
-Condition_label_IG <- c(annot_disc[(annot_disc$sample_id %in% sample_ids_IG),]$type,
-                        annot_val[(annot_val$sample_id %in% sample_ids_IG),]$type)
-Condition_label_IG <- gsub("IG", "Healthy implant", Condition_label_IG)
-Condition_label_IK <- c(annot_disc[(annot_disc$sample_id %in% sample_ids_IK),]$type,
-                        annot_val[(annot_val$sample_id %in% sample_ids_IK),]$type)
-Condition_label_IK <- gsub("IK", "Peri-implantitis", Condition_label_IK)
-
-Cohort_label_IG <- c(rep("Discovery", nrow(annot_disc[annot_disc$sample_id %in% sample_ids_IG,])),
-                     rep("Validation", nrow(annot_val[annot_val$sample_id %in% sample_ids_IG,])))
-Cohort_label_IK <- c(rep("Discovery", nrow(annot_disc[annot_disc$sample_id %in% sample_ids_IK,])),
-                     rep("Validation", nrow(annot_val[annot_val$sample_id %in% sample_ids_IK,])))
-
-sample_annot_IK <- HeatmapAnnotation(
-  Condition = Condition_label_IK,
-  Cohort = Cohort_label_IK,
-  col = list(Condition = c("Peri-implantitis" = "#c44826", "Healthy implant" = "#5d7034"),
-             Cohort = c("Discovery" = "#e39a34", "Validation" = "#31586d")),
-  show_legend = TRUE,
-  annotation_name_gp = gpar(fontsize = 0))
-
-sample_annot_IG <- HeatmapAnnotation(
-  Condition = Condition_label_IG,
-  Cohort = Cohort_label_IG,
-  col = list(Condition = c("Peri-implantitis" = "#c44826", "Healthy implant" = "#5d7034"),
-             Cohort = c("Discovery" = "#e39a34", "Validation" = "#31586d")),
-  show_legend = TRUE,
-  annotation_name_gp = gpar(fontsize = 0))
-
-row_order <- c("TMPRSS11B","TACSTD2","SPINT1","SLPI","SERPINB5","RPS26","RPS23","RPL31","PAM","MMP12",
-              "MAL2","LPO","LAMC2","LAMA3","GRN","GALNT5","FCGBP","FAT2","ASS1","ANXA8","ALDH3A1",
-              "UBE2V2","SH3BGRL","PGLYRP1","PEAK3","GRB2","GMFG","GLRX","CAT")
-
-row_order <- match(row_order, rownames(to_heat_joint))
-row_order <- rev(row_order)
-
-heatmap_IK <- Heatmap(
-  as.matrix(to_heat_joint[,sample_ids_IK]),
-  show_row_names = TRUE,
-  show_column_names = FALSE,
-  column_names_gp = gpar(fontsize = 10, angle = 90),
-  row_names_gp = gpar(fontsize = 10),
-  row_names_side  = "left",
-  column_names_side = "top",
-  column_dend_height = unit(0.6, "cm"),
-  show_column_dend = T,
-  cluster_rows = F,
-  row_order = row_order,
-  col = panel_colors,
-  top_annotation = sample_annot_IK,
-  heatmap_legend_param = list(title = "Z-score",
-                              labels_gp = gpar(fontsize = 10)))
-
-heatmap_IG <- Heatmap(
-  as.matrix(to_heat_joint[,sample_ids_IG]),
-  show_row_names = TRUE,
-  show_column_names = FALSE,
-  column_names_gp = gpar(fontsize = 10, angle = 90),
-  row_names_gp = gpar(fontsize = 10),
-  row_names_side  = "left",
-  column_names_side = "top",
-  show_row_dend = TRUE,
-  column_dend_height = unit(0.6, "cm"),
-  show_column_dend = TRUE,
-  cluster_rows = F,
-  row_order = row_order,
-  col = panel_colors,
-  top_annotation = sample_annot_IG,
-  heatmap_legend_param = list(title = "Z-score",
-                              labels_gp = gpar(fontsize = 10)))
-
-draw(heatmap_IK + heatmap_IG)
 
 ```
-
-#correlation with external validation cohort
+#correlation to cohort 3
 ```{r}
 #overlap of all identified proteins (after sparsred)
 all_prots_cohort1 <- limma_disc %>%
   filter(Contrast == "IKvIG") 
 all_prots_cohort1 <- all_prots_cohort1$Protein.Group
-#after sparsred: 3011
+#3011 proteins input for limma - cohort 1
 
 all_prots_cohort2 <- limma_val %>%
-  filter(Contrast == "IKvIG") 
+  filter(Contrast == "IKvIG")
 all_prots_cohort2 <- all_prots_cohort2$Protein.Group
-#after sparsred: 4021 
-
-#load limma from validation cohort
-limma_exval <- read.csv("limma_IK_IG_ZG_external_validation_cohort.csv", row.names = 1)
+#4021 proteins input for limma - cohort 2
 
 all_prots_cohort3 <- limma_exval %>%
-  filter(Contrast == "IKvIG") 
+  filter(Contrast == "IKvIG")
 all_prots_cohort3 <- all_prots_cohort3$Protein.Group
-#after sparsred: 4765
+#4765 proteins input for limma - cohort 2
 
-all_prots_across <- intersect(all_prots_cohort1, intersect(all_prots_cohort2, all_prots_cohort3))
-#2931 across all three
+all_prots_123 <- intersect(all_prots_cohort1, intersect(all_prots_cohort2, all_prots_cohort3))
+#2931
 
-for_corr <- data.frame(Protein.Group = all_prots_across)
+#Discovery vs. External Validation
+for_corr <- data.frame(Protein.Group = all_prots_123)
 
 for_corr <- left_join(for_corr, limma_disc[limma_disc$Contrast == "IKvIG",c(1,7)])
-colnames(for_corr)[2] <- "logFC_disc"
-
-for_corr <- left_join(for_corr, limma_val[limma_val$Contrast == "IKvIG",c(1,7)])
-colnames(for_corr)[3] <- "logFC_val"
+colnames(for_corr)[2] <- "logFC2023"
 
 for_corr <- left_join(for_corr, limma_exval[limma_exval$Contrast == "IKvIG",c(1,7)])
-colnames(for_corr)[4] <- "logFC_exval"
+colnames(for_corr)[3] <- "logFC2025"
+
+#add column to mark the 52 good proteins
+for_corr <- for_corr %>%
+  mutate(prots_good = ifelse(Protein.Group %in% prots_good, "yes", "no"))
 
 #calculate pearson correlation
-corr_2023_2025 <- cor(for_corr$logFC_disc, for_corr$logFC_exval, method = 'pearson')
-# R = 0.63
-corr_2024_2025 <- cor(for_corr$logFC_val, for_corr$logFC_exval, method = 'pearson')
-# R = 0.75
+corr_all <- cor(for_corr$logFC2023, for_corr$logFC2025, method = 'pearson')
+#R = 0.63
 
-#correlation of the 29 prots in the 51 panels
+corr_prots_good <- cor(for_corr$logFC2023[for_corr$prots_good == "yes"],
+                       for_corr$logFC2025[for_corr$prots_good == "yes"],
+                       method = 'pearson')
+#R = 0.87
+
+ggplot(for_corr, aes(x = logFC2023, y = logFC2025, color = prots_good)) +
+  geom_hline(yintercept = 0, color = "grey40", linewidth = 0.5) +
+  geom_vline(xintercept = 0, color = "grey40", linewidth = 0.5) +
+  geom_point(data = for_corr[for_corr$prots_good == "no",], 
+             aes(x = logFC2023, y = logFC2025, color = prots_good), size = 2, alpha = 0.9) +
+  geom_point(data = for_corr[for_corr$prots_good == "yes",], 
+             aes(x = logFC2023, y = logFC2025, color = prots_good), size = 2, alpha = 0.9) +
+  theme_manuscript +  
+  labs(x = "Log2 FC", y = "Log2 FC") +
+  ylim(-2.7, 2) +
+  xlim(-2.7, 2) +
+  scale_color_manual(values = c("yes" = "grey10", "no" = "grey60"))
+
+
+#Validation vs. External Validation
+for_corr <- data.frame(Protein.Group = all_prots_123)
+
+for_corr <- left_join(for_corr, limma_val[limma2$Contrast == "IKvIG",c(1,7)])
+colnames(for_corr)[2] <- "logFC2024"
+
+for_corr <- left_join(for_corr, limma_exval[limma3$Contrast == "IKvIG",c(1,7)])
+colnames(for_corr)[3] <- "logFC2025"
+
+#add column to mark the 52 good proteins
 for_corr <- for_corr %>%
-  mutate(prots29_panel = ifelse(Protein.Group %in% panel_selection_prots, "yes", "no"))
+  mutate(prots_good = ifelse(Protein.Group %in% prots_good, "yes", "no"))
 
-corr_2023_2025_29 <- cor(for_corr$logFC_disc[for_corr$prots29_panel == "yes"],
-                         for_corr$logFC_exval[for_corr$prots29_panel == "yes"],
-                         method = 'pearson')
-# R = 0.92
-corr_2024_2025_29 <- cor(for_corr$logFC_val[for_corr$prots29_panel == "yes"],
-                         for_corr$logFC_exval[for_corr$prots29_panel == "yes"],
-                         method = 'pearson')
-# R = 0.92
+#calculate pearson correlation
+corr_all <- cor(for_corr$logFC2024, for_corr$logFC2025, method = 'pearson')
+#R = 0.75
 
-#colored when in the 29 prots 
-ggplot(for_corr %>% arrange(prots29_panel)) +
+corr_prots_good <- cor(for_corr$logFC2024[for_corr$prots_good == "yes"],
+                       for_corr$logFC2025[for_corr$prots_good == "yes"],
+                       method = 'pearson')
+#R = 0.91
+
+ggplot(for_corr, aes(x = logFC2024, y = logFC2025, color = prots_good)) +
   geom_hline(yintercept = 0, color = "grey40", linewidth = 0.5) +
   geom_vline(xintercept = 0, color = "grey40", linewidth = 0.5) +
-  geom_point(aes(x = logFC_disc, y = logFC_exval, color = prots29_panel), size = 1.5, alpha = 0.9) +
+  geom_point(data = for_corr[for_corr$prots_good == "no",], 
+             aes(x = logFC2024, y = logFC2025, color = prots_good), size = 2, alpha = 0.9) +
+  geom_point(data = for_corr[for_corr$prots_good == "yes",], 
+             aes(x = logFC2024, y = logFC2025, color = prots_good), size = 2, alpha = 0.9) +
   theme_manuscript +  
   labs(x = "Log2 FC", y = "Log2 FC") +
-  ylim(-2, 2) +
+  ylim(-2.7, 2) +
   xlim(-2.7, 2) +
-  scale_color_manual(values = c("yes" = "#e39a34", "no" = "grey70"))
+  scale_color_manual(values = c("yes" = "grey10", "no" = "grey60"))
 
-ggplot(for_corr %>% arrange(prots29_panel)) +
-  geom_hline(yintercept = 0, color = "grey40", linewidth = 0.5) +
-  geom_vline(xintercept = 0, color = "grey40", linewidth = 0.5) +
-  geom_point(aes(x = logFC_val, y = logFC_exval, color = prots29_panel), size = 1.5, alpha = 0.9) +
-  theme_manuscript +  
-  labs(x = "Log2 FC", y = "Log2 FC") +
-  ylim(-2, 2) +
-  xlim(-2.7, 2) +
-  scale_color_manual(values = c("yes" = "#31586d", "no" = "grey70"))
 ```
-#train 51 panels on external validation cohort
+
+#split cohort 3 into training/testing and CV folds
 ```{r}
-#make an empty list to store the results
-panel_results_exval <- list()
+#prepare data
+model_mat3 <- prot_mat_exval[candidates1,annot_exval$sample_id[annot_exval$type != "ZG"]]
+model_mat3 <- as.data.frame(t(model_mat3))
 
-#loop through panels execute the make_model function
-for (i in seq_along(panel_selection)) {
-  
-  print(length(panel_results_exval)+1)
-  
-  #split the panel into a vector of ids
-  comb <- unlist(strsplit(panel_selection[i], ","))
-  
-  #prepare data
-  dataML <- prep_df(classifier_mat_exval, comb)
+model_mat3$type <- annot_exval$type[annot_exval$type != "ZG"]
+model_mat3$type <- factor(model_mat3$type, levels = c("IG", "IK"))
 
-  #split data into training and testing (no need for validation set)
-  set.seed(1234)
-  inTrain <- createDataPartition(y = dataML$type, p = 0.70, list = FALSE)
-  training <- dataML[inTrain,]
-  testing <- dataML[-inTrain,]
+patient_groups3 <- annot_exval$patient_id[annot_exval$type != "ZG"]
 
-  #train the final model with the best hyperparameters
-  xgb_model <- train_xgboost_model(training, best_params_exval)
+#patient-level information
+patient_df3 <- data.frame(
+  sample_id = rownames(model_mat3),
+  patient_id = patient_groups3)
+
+#split patients into training and testing
+set.seed(1234)
+inTrain <- createDataPartition(y = unique(patient_df3$patient_id), p = 0.65, list = FALSE)
+
+training_patients3 <- unique(patient_df3$patient_id)[inTrain]
+testing_patients3 <- unique(patient_df3$patient_id)[-inTrain]
+
+training_ids3 <- patient_df3$sample_id[patient_df3$patient_id %in% training_patients3]
+testing_ids3 <- patient_df3$sample_id[patient_df3$patient_id %in% testing_patients3]
+
+sample_split_ratio <- length(training_ids3)/nrow(model_mat3)
+
+training3 <- model_mat3[training_ids3,]
+testing3 <- model_mat3[testing_ids3,]
+
+table(training3$type)
+#IG IK 
+#15 16
+# = 48% IGs, 52% IKs
+
+table(testing3$type)
+#IG IK 
+# 6  6 
+# = 50% IGs, 50% IKs
+
+#split training into 5 folds based on patients
+set.seed(123)
+folds3 <- groupKFold(patient_df3$patient_id[patient_df3$patient_id %in% training_patients3], k = 5)
+
+#xgboost needs test indices
+folds_xgb3 <- lapply(folds3, function(train_idx) {
+  setdiff(seq_len(nrow(training3)), train_idx)
+  })
+
+```
+#loop through panel combinations - cohort 3
+```{r}
+#start the loop through combinations here
+results_list <- future_lapply(seq_along(valid_combs_disc_for3_p), function(i) {
+
+  comb <- valid_combs_disc_for3_p[[i]]
+  comb_name <- paste(comb, collapse = ",")
+
+  #comb_mat <- prep_df(model_mat3, comb)
+  
+  comb_mat <- tryCatch(
+    prep_df(model_mat3, comb),
+    error = function(e) {
+      message("Skipping combination ", i, " due to tuning error: ", e$message)
+      return(NULL)
+    }
+  )
+  
+  if (is.null(comb_mat)) {
+    return(NULL)
+  }
+
+  # parameter tuning
+  training <- tryCatch(
+    comb_mat[training_ids3,],
+    error = function(e) {
+      message("Skipping combination ", i, " due to tuning error: ", e$message)
+      return(NULL)
+    }
+  )
+  
+  if (is.null(training)) {
+    return(NULL)
+  }
+  
+  testing <- tryCatch(
+    comb_mat[testing_ids3,],
+    error = function(e) {
+      message("Skipping combination ", i, " due to tuning error: ", e$message)
+      return(NULL)
+    }
+  )
+  
+  if (is.null(testing)) {
+    return(NULL)
+  }
+  
+
+  params <- tryCatch(
+    tune_xgboost_bayes(training, folds_xgb3),
+    error = function(e) {
+      message("Skipping combination ", i, " due to tuning error: ", e$message)
+      return(NULL)
+    }
+  )
+  
+    if (is.null(params)) {
+    return(NULL)
+  }
+  
+  #params <- tune_xgboost_bayes(training, folds_xgb)
+
+  xgb_model <- train_xgboost_model(training, params)
 
   #evaluate the model on the test data
-  result <- evaluate_model(xgb_model, testing, comb)
+  dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
   
-  panel_results_exval[[i]] <- result
+  #predicted probabilities
+  pred_probs <- predict(xgb_model, dtest)
+  
+  #compute ROC, 95% CI, and the best threshold using Youden's index
+  roc_obj <- roc(as.numeric(testing$type) - 1, pred_probs, quiet = TRUE, ci = TRUE)
+  #roc_obj$ci
 
-}
+  ci_obj <- ci.se(roc_obj, specificities = seq(0, 1, l = 25))
+  ci_df <- data.frame(x = as.numeric(rownames(ci_obj)),
+                     lower = ci_obj[, 1],
+                     upper = ci_obj[, 3])
 
-panel_results_exval <- do.call(rbind, lapply(panel_results_exval, as.data.frame))
+  best_threshold <- coords(roc_obj, "best", ret = "threshold", best.method = "youden")
+  best_threshold <- best_threshold[1,1]
 
-panel_results_exval <- panel_results_exval %>%
-  mutate(above90 = ifelse(round(AUC, digits = 2) >= 0.90, "yes", "no"))
+  #classify based on best threshold
+  pred_class <- ifelse(pred_probs > best_threshold, "IK", "IG")
+  pred_class <- factor(pred_class, levels = levels(testing$type))
+  conf_matrix <- confusionMatrix(pred_class, testing$type, positive = "IK")
 
-#3 panels > 0.90 
-panel_selection_final <- panel_results_exval[panel_results_exval$above90 == "yes",]$prots_selection
+  pr_obj <- pr.curve(scores.class0 = pred_probs, 
+                     weights.class0 = as.numeric(testing$type)-1, 
+                     curve = TRUE)
+  
+  brier_score <- BrierScore(
+    z = cbind(`0` = 1 - pred_probs, `1` = pred_probs),
+    class = as.numeric(testing$type) - 1
+    )
+
+  # return everything
+  list(
+    comb = comb_name,
+    auc = roc_obj$auc,
+    ci_lower = roc_obj$ci[1],
+    ci_upper = roc_obj$ci[3],
+    params = params,
+    roc_obj = roc_obj,
+    ci_df = ci_df,
+    threshold = best_threshold, 
+    pr_obj = pr_obj,
+    pr_auc_int = pr_obj$auc.integral,
+    pr_auc_dg = pr_obj$auc.davis.goadrich,
+    conf_mat = conf_matrix,
+    brier_score = brier_score
+    )
+  },
+  future.seed = 1234
+)
+
+
+saveRDS(results_list, "files\\results_list_cohort3.RDS")
+
+# dataframe
+results_df3 <- do.call(rbind, lapply(results_list, function(x) {
+  data.frame(
+    comb = x$comb,
+    auc = x$auc,
+    ci_lower = x$ci_lower,
+    ci_upper = x$ci_upper,
+    pr_auc_int = x$pr_auc_int,
+    pr_auc_dg = x$pr_auc_dg,
+    brier_score = x$brier_score
+  )
+}))
+
+results_df3 <- results_df3 %>%
+  mutate(prot1 = gsub(",.*", "", comb)) %>%
+  mutate(prot2 = gsub(".*,", "", comb))
+
+results_df3 <- left_join(results_df3, prot2gene, by = c("prot1" = "Protein.Group"))
+colnames(results_df3)[10] <- "gene1"
+results_df3 <- left_join(results_df3, prot2gene, by = c("prot2" = "Protein.Group"))
+colnames(results_df3)[11] <- "gene2"
+
+# parameter list (same structure as before)
+params_list <- lapply(results_list, function(x) x$params)
+names(params_list) <- sapply(results_list, function(x) x$comb)
+
+# roc_obj list
+roc_list <- lapply(results_list, function(x) x$roc_obj)
+names(roc_list) <- sapply(results_list, function(x) x$comb)
+
+ci_dfs <- lapply(results_list, function(x) x$ci_df)
+names(ci_dfs) <- sapply(results_list, function(x) x$comb)
+
+# pr_obj list
+pr_list <- lapply(results_list, function(x) x$pr_obj)
+names(pr_list) <- sapply(results_list, function(x) x$comb)
+
+
+saveRDS(results_df3, "files\\results_df_cohort3.RDS")
+saveRDS(params_list, "files\\params_list_cohort3.RDS")
+saveRDS(roc_list, "files\\roc_list_cohort3.RDS")
+saveRDS(ci_dfs, "files\\ci_dfs_cohort3.RDS")
+saveRDS(pr_list, "files\\pr_list_cohort3.RDS")
+
+write.csv(results_df3, "files\\results_df_cohort3.csv")
+
 ```
-#3 panels - ROC plots
+#permutation testing
 ```{r}
-#discovery
-roc_df_list_2023_3 <- list()
-auc_values_2023_3 <- data.frame()
+#train model using the stored params on the same data as before
+#test on shuffled testing labels
+#report auc
 
-#now loop
-for (panel in panel_selection_final) {
-    print(nrow(auc_values_2023_3)+1)
+results <- future_lapply(names(params_list), FUN = function(comb_name) {
 
-    comb <- unlist(strsplit(panel, ","))
+    comb <- unlist(str_split(comb_name, pattern = ","))
 
-    dataML <- prep_df(classifier_mat_disc, comb)
-    
-    set.seed(1234)
-    inTrain <- createDataPartition(y = dataML$type, p = 0.70, list = FALSE)
-    training <- dataML[inTrain,]
-    testing <- dataML[-inTrain,]
-    
-    xgb_model <- train_xgboost_model(training, best_params_disc)
-    
-    dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
-    
+    comb_mat <- prep_df(model_mat3, comb)
+
+    training <- comb_mat[training_ids3, ]
+    testing  <- comb_mat[testing_ids3, ]
+
+    labels_org <- testing$type
+
+    params <- params_list[[comb_name]]
+
+    xgb_model <- train_xgboost_model(training, params)
+
+    dtest <- xgb.DMatrix(
+      data = as.matrix(testing[, -ncol(testing)])
+    )
+
     pred_probs <- predict(xgb_model, dtest)
-    
-    roc_obj <- roc(response = as.numeric(testing$type) - 1, predictor = pred_probs)
-    
-    roc_data <- data.frame(
-      Sens = roc_obj[["sensitivities"]],
-      Spec = roc_obj[["specificities"]])
-    roc_data$SpecNeg <- 1- roc_data$Spec
-    roc_data <- roc_data[order(abs(roc_data$Sens), decreasing = FALSE), ]
-    auc_value <- roc_obj[["auc"]]
-    
-    roc_df_list_2023_3[[length(roc_df_list_2023_3) + 1]] <- roc_data
-    auc_values_2023_3[nrow(auc_values_2023_3)+1,"panel"] <- panel
-    auc_values_2023_3[nrow(auc_values_2023_3),"auc"] <- auc_value
+
+    auc_vec <- numeric(10000)
+
+    for (i in seq_len(10000)) {
+
+      labels_permut <- sample(labels_org)
+
+      roc_obj <- roc(
+        response = as.numeric(labels_permut) - 1,
+        predictor = pred_probs,
+        quiet = TRUE
+      )
+
+      auc_vec[i] <- as.numeric(roc_obj$auc)
+    }
+
+    auc_vec
+  },
+  future.seed = 1234
+)
+
+# Convert list of vectors to data.frame
+auc_permut3 <- as.data.frame(do.call(cbind, results))
+colnames(auc_permut3) <- names(params_list)
+
+write.csv(auc_permut3, "files\\auc_permut3.csv")
+
+#p-value calculation
+n_permut <- 10000
+
+p_vals3 <- data.frame(comb = colnames(auc_permut3), p_val = NA)
+
+for (comb in colnames(auc_permut3)) {
+  org_auc <- results_df3[results_df3$comb == comb,"auc"]
+  n_greater <- sum(auc_permut3[,comb] >= org_auc, na.rm = TRUE)
+  p_val <- n_greater/n_permut
+  p_vals3[p_vals3$comb == comb,"p_val"] <- p_val
 }
 
-#add the "panel" column to each df
-for (i in seq_along(roc_df_list_2023_3)) {
-    roc_df_list_2023_3[[i]]$panel <- panel_selection_final[i]
+p_vals3 <- p_vals3 %>%
+  mutate(p_val_adj = p.adjust(p_val, method = "BH"))
+
+results_df3 <- left_join(results_df3, p_vals3)
+```
+#evaluate
+```{r}
+panels_comp <- results_df[,c(1,8:11)]
+
+panels_comp <- left_join(panels_comp, results_df[,c(1:7)])
+colnames(panels_comp)[6:11] <- paste("Disc", colnames(panels_comp)[6:11], sep = "_")
+
+panels_comp <- left_join(panels_comp, results_df2[,c(1:7)])
+colnames(panels_comp)[12:17] <- paste("Val", colnames(panels_comp)[12:17], sep = "_")
+
+panels_comp <- left_join(panels_comp, results_df3[,c(1:7)])
+colnames(panels_comp)[18:23] <- paste("ExVal", colnames(panels_comp)[18:23], sep = "_")
+
+panels_comp <- panels_comp %>%
+  mutate(panel_name = paste(gene2, gene1, sep = " + "))
+
+panels_comp_best <- panels_comp %>%
+  filter(Disc_auc >= 0.85) %>%
+  filter(Val_auc >= 0.85) %>%
+  filter(ExVal_auc >= 0.85)
+
+panels_top5 <- panels_comp_best$comb
+panels_top5_prots <- unique(c(panels_comp_best$prot1, panels_comp_best$prot2))
+```
+#ROC curves of best 5 panels
+```{r}
+roc_list1 <- readRDS("files\\roc_list_cohort1.RDS")
+roc_list2 <- readRDS("files\\roc_list_cohort2.RDS")
+roc_list3 <- readRDS("files\\roc_list_cohort3.RDS")
+
+roc_list1 <- roc_list1[names(roc_list1) %in% panels_top5]
+roc_list2 <- roc_list2[names(roc_list2) %in% panels_top5]
+roc_list3 <- roc_list3[names(roc_list3) %in% panels_top5]
+
+#make dfs
+#cohort1
+roc_df1 <- list()
+
+for (comb in names(roc_list1)){
+  roc_obj <- roc_list1[[comb]]
+  
+  roc_data <- data.frame(
+    Panel = comb,
+    Sens = roc_obj[["sensitivities"]],
+    Spec = roc_obj[["specificities"]]
+    )
+  
+  roc_data$SpecNeg <- 1- roc_data$Spec
+  
+  roc_data <- roc_data[order(abs(roc_data$Sens), decreasing = FALSE), ]
+  
+  roc_data <- roc_data %>%
+    arrange(Sens, decreasing = FALSE)
+  
+  auc_value <- roc_obj[["auc"]]
+  
+  roc_data <- roc_data %>%
+    mutate(auc = auc_value) %>%
+    mutate(ci_lower = roc_obj[["ci"]][[1]]) %>%
+    mutate(ci_upper = roc_obj[["ci"]][[3]])
+  
+  roc_df1[[comb]] <- roc_data
 }
 
-#combine all data frames in the list into a single data frame
-roc_df_2023_3 <- bind_rows(roc_df_list_2023_3)
+roc_df1 <- do.call(rbind, roc_df1)
+roc_df1 <- roc_df1 %>%
+  mutate(cohort = "cohort1")
 
-roc_df_2023_3$cohort <- "Discovery cohort"
+#cohort2
+roc_df2 <- list()
 
-
-
-
-#validation
-roc_df_list_2024_3 <- list()
-auc_values_2024_3 <- data.frame()
-
-#now loop
-for (panel in panel_selection_final) {
-    print(nrow(auc_values_2024_3)+1)
-
-    comb <- unlist(strsplit(panel, ","))
-
-    dataML <- prep_df(classifier_mat_val, comb)
-    
-    set.seed(1234)
-    inTrain <- createDataPartition(y = dataML$type, p = 0.70, list = FALSE)
-    training <- dataML[inTrain,]
-    testing <- dataML[-inTrain,]
-    
-    xgb_model <- train_xgboost_model(training, best_params_val)
-    
-    dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
-    
-    pred_probs <- predict(xgb_model, dtest)
-    
-    roc_obj <- roc(response = as.numeric(testing$type) - 1, predictor = pred_probs)
-    
-    roc_data <- data.frame(
-      Sens = roc_obj[["sensitivities"]],
-      Spec = roc_obj[["specificities"]])
-    roc_data$SpecNeg <- 1- roc_data$Spec
-    roc_data <- roc_data[order(abs(roc_data$Sens), decreasing = FALSE), ]
-    auc_value <- roc_obj[["auc"]]
-    
-    roc_df_list_2024_3[[length(roc_df_list_2024_3) + 1]] <- roc_data
-    auc_values_2024_3[nrow(auc_values_2024_3)+1,"panel"] <- panel
-    auc_values_2024_3[nrow(auc_values_2024_3),"auc"] <- auc_value
+for (comb in names(roc_list2)){
+  roc_obj <- roc_list2[[comb]]
+  
+  roc_data <- data.frame(
+    Panel = comb,
+    Sens = roc_obj[["sensitivities"]],
+    Spec = roc_obj[["specificities"]]
+    )
+  
+  roc_data$SpecNeg <- 1- roc_data$Spec
+  
+  roc_data <- roc_data[order(abs(roc_data$Sens), decreasing = FALSE), ]
+  
+  roc_data <- roc_data %>%
+    arrange(Sens, decreasing = FALSE)
+  
+  auc_value <- roc_obj[["auc"]]
+  
+  roc_data <- roc_data %>%
+    mutate(auc = auc_value) %>%
+    mutate(ci_lower = roc_obj[["ci"]][[1]]) %>%
+    mutate(ci_upper = roc_obj[["ci"]][[3]])
+  
+  roc_df2[[comb]] <- roc_data
 }
 
-#add the "panel" column to each df
-for (i in seq_along(roc_df_list_2024_3)) {
-    roc_df_list_2024_3[[i]]$panel <- panel_selection_final[i]
+roc_df2 <- do.call(rbind, roc_df2)
+roc_df2 <- roc_df2 %>%
+  mutate(cohort = "cohort2")
+
+#cohort3
+roc_df3 <- list()
+
+for (comb in names(roc_list3)){
+  roc_obj <- roc_list3[[comb]]
+  
+  roc_data <- data.frame(
+    Panel = comb,
+    Sens = roc_obj[["sensitivities"]],
+    Spec = roc_obj[["specificities"]]
+    )
+  
+  roc_data$SpecNeg <- 1- roc_data$Spec
+  
+  roc_data <- roc_data[order(abs(roc_data$Sens), decreasing = FALSE), ]
+  
+  roc_data <- roc_data %>%
+    arrange(Sens, decreasing = FALSE)
+  
+  auc_value <- roc_obj[["auc"]]
+  
+  roc_data <- roc_data %>%
+    mutate(auc = auc_value) %>%
+    mutate(ci_lower = roc_obj[["ci"]][[1]]) %>%
+    mutate(ci_upper = roc_obj[["ci"]][[3]])
+  
+  roc_df3[[comb]] <- roc_data
 }
 
-#combine all data frames in the list into a single data frame
-roc_df_2024_3 <- bind_rows(roc_df_list_2024_3)
+roc_df3 <- do.call(rbind, roc_df3)
+roc_df3 <- roc_df3 %>%
+  mutate(cohort = "cohort3")
 
-roc_df_2024_3$cohort <- "Validation cohort"
+#join all
+roc_df_joint <- rbind(roc_df1, roc_df2, roc_df3)
 
-
-
-
-#external validation
-roc_df_list_2025_3 <- list()
-auc_values_2025_3 <- data.frame()
-
-#now loop
-for (panel in panel_selection_final) {
-    print(nrow(auc_values_2025_3)+1)
-
-    comb <- unlist(strsplit(panel, ","))
-
-    dataML <- prep_df(classifier_mat_exval, comb)
-    
-    set.seed(1234)
-    inTrain <- createDataPartition(y = dataML$type, p = 0.70, list = FALSE)
-    training <- dataML[inTrain,]
-    testing <- dataML[-inTrain,]
-    
-    xgb_model <- train_xgboost_model(training, best_params_exval)
-    
-    dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
-    
-    pred_probs <- predict(xgb_model, dtest)
-    
-    roc_obj <- roc(response = as.numeric(testing$type) - 1, predictor = pred_probs)
-    
-    roc_data <- data.frame(
-      Sens = roc_obj[["sensitivities"]],
-      Spec = roc_obj[["specificities"]])
-    roc_data$SpecNeg <- 1- roc_data$Spec
-    roc_data <- roc_data[order(abs(roc_data$Sens), decreasing = FALSE), ]
-    auc_value <- roc_obj[["auc"]]
-    
-    roc_df_list_2025_3[[length(roc_df_list_2025_3) + 1]] <- roc_data
-    auc_values_2025_3[nrow(auc_values_2025_3)+1,"panel"] <- panel
-    auc_values_2025_3[nrow(auc_values_2025_3),"auc"] <- auc_value
-}
-
-#add the "panel" column to each df
-for (i in seq_along(roc_df_list_2025_3)) {
-    roc_df_list_2025_3[[i]]$panel <- panel_selection_final[i]
-}
-
-#combine all data frames in the list into a single data frame
-roc_df_2025_3 <- bind_rows(roc_df_list_2025_3)
-
-roc_df_2025_3$cohort <- "External validation cohort"
-
-
-#joint plotting
-roc_df_2023_3 <- left_join(roc_df_2023_3, auc_values_2023_3)
-
-roc_df_2024_3 <- left_join(roc_df_2024_3, auc_values_2024_3)
-
-roc_df_2025_3 <- left_join(roc_df_2025_3, auc_values_2025_3)
-
-roc_df_joint <- rbind(roc_df_2023_3, roc_df_2024_3, roc_df_2025_3)
-
-roc_df_joint <- left_join(roc_df_joint, panel_selection_info)
+roc_df_joint <- left_join(roc_df_joint, panels_comp_best[,c(1,4,5)], 
+                          by = c("Panel" = "comb"))
 
 roc_df_joint <- roc_df_joint %>%
   mutate(panel_name = paste(gene2, gene1, sep = " + "))
 
-ggplot(roc_df_joint, aes(x = SpecNeg, y = Sens, color = panel)) +
-  geom_step(data = roc_df_joint %>% filter(cohort == "Validation cohort"), 
+
+#get CI values for plotting
+ci_list1 <- readRDS("files\\ci_dfs_cohort1.RDS")
+ci_list2 <- readRDS("files\\ci_dfs_cohort2.RDS")
+ci_list3 <- readRDS("files\\ci_dfs_cohort3.RDS")
+
+ci_list1 <- ci_list1[names(ci_list1) %in% panels_top5]
+ci_list2 <- ci_list2[names(ci_list2) %in% panels_top5]
+ci_list3 <- ci_list3[names(ci_list3) %in% panels_top5]
+
+# Add the "panel" column to each DataFrame in results_df_list
+for (i in seq_along(ci_list1)) {
+    ci_list1[[i]]$panel <- names(ci_list1)[i]
+}
+
+for (i in seq_along(ci_list2)) {
+    ci_list2[[i]]$panel <- names(ci_list2)[i]
+}
+
+for (i in seq_along(ci_list3)) {
+    ci_list3[[i]]$panel <- names(ci_list3)[i]
+    ci_list3[[i]]$cohort <- "cohort3"
+
+}
+
+
+ci_df1 <- do.call(rbind, ci_list1)
+ci_df1 <- ci_df1 %>%
+  mutate(cohort = "cohort1")
+
+ci_df2 <- do.call(rbind, ci_list2)
+ci_df2 <- ci_df2 %>%
+  mutate(cohort = "cohort2")
+
+ci_df3 <- do.call(rbind, ci_list3)
+ci_df3 <- ci_df3 %>%
+  mutate(cohort = "cohort3")
+
+
+ci_df <- rbind(ci_df1, ci_df2, ci_df3)
+
+ci_df <- ci_df %>%
+  mutate(xneg = 1 - x)
+
+ci_df <- left_join(ci_df, panels_comp_best[,c(1,4,5)], by = c("panel" = "comb"))
+
+ci_df <- ci_df %>%
+  mutate(panel_name = paste(gene2, gene1, sep = " + "))
+
+#add column with label text
+roc_df_joint <- roc_df_joint %>%
+  mutate(label = paste0("AUC = ", sprintf("%.2f", auc), " (", sprintf("%.2f", ci_lower), "-", 
+                       sprintf("%.2f", ci_upper), ")"))
+
+#plot ROCs with CIs
+ggplot() +
+  geom_ribbon(data = ci_df %>% filter(cohort == "cohort1"), 
+              aes(x = xneg, ymin = lower, ymax = upper, fill = cohort), alpha = 0.1) +
+  geom_ribbon(data = ci_df %>% filter(cohort == "cohort2"), 
+              aes(x = xneg, ymin = lower, ymax = upper, fill = cohort), alpha = 0.1) +
+  geom_ribbon(data = ci_df %>% filter(cohort == "cohort3"), 
+              aes(x = xneg, ymin = lower, ymax = upper, fill = cohort), alpha = 0.1) +
+  geom_step(data = roc_df_joint %>% filter(cohort == "cohort2"), 
              aes(x = SpecNeg, y = Sens, color = cohort), size = 1) + # Background layer
-  geom_step(data = roc_df_joint %>% filter(cohort == "Discovery cohort"), 
+
+  geom_step(data = roc_df_joint %>% filter(cohort == "cohort1"), 
              aes(x = SpecNeg, y = Sens, color = cohort), size = 1) +    # Foreground layer
-  geom_step(data = roc_df_joint %>% filter(cohort == "External validation cohort"), 
+  geom_step(data = roc_df_joint %>% filter(cohort == "cohort3"), 
              aes(x = SpecNeg, y = Sens, color = cohort), size = 1) +
-  geom_text(data = roc_df_joint %>% filter(cohort == "Discovery cohort"),
-            aes(x = 0.7, y = 0.40, label = paste("AUC =", sprintf("%.2f", auc)), fontface = "bold"),
+  geom_text(data = roc_df_joint %>% filter(cohort == "cohort1"),
+            aes(x = 0.6, y = 0.40, label = label, fontface = "bold"),
             color = "#e39a34", size = 4) +
-  geom_text(data = roc_df_joint %>% filter(cohort == "Validation cohort"),
-            aes(x = 0.7, y = 0.25, label = paste("AUC =", sprintf("%.2f", auc)), fontface = "bold"),
+  geom_text(data = roc_df_joint %>% filter(cohort == "cohort2"),
+            aes(x = 0.6, y = 0.25, label = label, fontface = "bold"),
             color = "#31586d", size = 4) +
-  geom_text(data = roc_df_joint %>% filter(cohort == "External validation cohort"),
-            aes(x = 0.7, y = 0.10, label = paste("AUC =", sprintf("%.2f", auc)), fontface = "bold"),
+  geom_text(data = roc_df_joint %>% filter(cohort == "cohort3"),
+            aes(x = 0.6, y = 0.10, label = label, fontface = "bold"),
             color = "seagreen", size = 4) +
-  facet_wrap(vars(panel_name), scales = "fixed", ncol = 8) +
+  facet_wrap(vars(panel_name), scales = "fixed", ncol = 5) +
   labs(x = "1 - Specificity",
        y = "Sensitivity",
        color = "") +
@@ -1038,182 +1496,440 @@ ggplot(roc_df_joint, aes(x = SpecNeg, y = Sens, color = panel)) +
   theme(strip.text = element_text(size = 10, color = "black", face = "bold"),
         legend.title = element_text(size = 10, color = "black"),
         legend.position = "right") +
-  scale_color_manual(values = c("Discovery cohort" = "#e39a34", "Validation cohort" = "#31586d", "External validation cohort" = "seagreen"))
+  scale_color_manual(values = c("cohort1" = "#e39a34", "cohort2" = "#31586d", "cohort3" = "seagreen"),
+                     labels = c("cohort1" = "Discovery cohort", "cohort2" = "Validation cohort",
+                                "cohort3" = "External validation cohort")) +
+  scale_fill_manual(values = c("cohort1" = "#e39a34", "cohort2" = "#31586d", "cohort3" = "seagreen"),
+                     labels = c("cohort1" = "Discovery cohort", "cohort2" = "Validation cohort",
+                                "cohort3" = "External validation cohort"))
 ```
-#3 panels - boxplots
+#boxplots of 6 proteins in final top5 panels
 ```{r}
-#proteins within panels
-panels3_prots <- unique(c(panel_selection_info[panel_selection_info$panel %in% panel_selection_final,]$prot1,
-                          panel_selection_info[panel_selection_info$panel %in% panel_selection_final,]$prot2))
-
 #get p-values from limma
-p_2023 <- limma_disc %>%
-  filter(Contrast == "IKvIG") %>%
-  filter(Protein.Group %in% panels3_prots)
-p_2023 <- p_2023[,c(4,7,9)]
-p_2023 <- p_2023 %>%
-  mutate(cohort = "2023")
+p_2023 <- limma_disc[,c(4,7,8)] %>%
+  filter(Contrast != "IGvZG") %>%
+  filter(Protein.Group %in% panels_top5_prots) %>%
+  mutate(cohort_name = "Discovery")
 
-p_2024 <- limma_val %>%
-  filter(Contrast == "IKvIG") %>%
-  filter(Protein.Group %in% panels3_prots)
-p_2024 <- p_2024[,c(4,7,9)]
-p_2024 <- p_2024 %>%
-  mutate(cohort = "2024")
+p_2023 <- pivot_wider(p_2023, names_from = Contrast, values_from = P.Value)
 
-p_2025 <- limma_exval %>%
-  filter(Contrast == "IKvIG") %>%
-  filter(Protein.Group %in% panels3_prots)
-p_2025 <- p_2025[,c(4,7,9)]
-p_2025 <- p_2025 %>%
-  mutate(cohort = "2025")
+p_2024 <- limma_val[,c(4,7,8)] %>%
+  filter(Contrast != "IGvZG") %>%
+  filter(Protein.Group %in% panels_top5_prots) %>%
+  mutate(cohort_name = "Validation")
+
+p_2024 <- pivot_wider(p_2024, names_from = Contrast, values_from = P.Value)
+
+p_2025 <- limma_exval[,c(4,7,8)] %>%
+  filter(Contrast != "IGvZG") %>%
+  filter(Protein.Group %in% panels_top5_prots) %>%
+  mutate(cohort_name = "External val.")
+
+p_2025 <- pivot_wider(p_2025, names_from = Contrast, values_from = P.Value)
 
 p_all <- rbind(p_2023, p_2024, p_2025)
 
-#get df with abundance values for each cohort
+p_all <- p_all %>%
+  mutate(IKvIG_symbol = case_when(IKvIG <= 0.0001 ~ "****",
+                                  IKvIG <= 0.001 & IKvIG > 0.0001 ~ "***",
+                                  IKvIG <= 0.01 & IKvIG > 0.001 ~ "**",
+                                  IKvIG <= 0.05 & IKvIG > 0.01 ~ "*",
+                                  IKvIG > 0.05 ~ "ns")) %>%
+  mutate(IKvZG_symbol = case_when(IKvZG <= 0.0001 ~ "****",
+                                  IKvZG <= 0.001 & IKvZG > 0.0001 ~ "***",
+                                  IKvZG <= 0.01 & IKvZG > 0.001 ~ "**",
+                                  IKvZG <= 0.05 & IKvZG > 0.01 ~ "*",
+                                  IKvZG > 0.05 ~ "ns"))
+  
+to_box <- prot_mat_joined_long %>%
+  filter(Protein.Group %in% panels_top5_prots)
 
-#sample_ids_IKIG_disc already existing
-#sample_ids_IKIG_val already existing
-sample_ids_IKIG_exval <- annot_exval[annot_exval$type != "ZG",]$sample_id
+to_box <- left_join(to_box, p_all)
 
-to_box_2023 <- prot_mat_disc[panels3_prots,sample_ids_IKIG_disc]
-to_box_2023 <- as.data.frame(t(scale(t(to_box_2023))))
-to_box_2023 <- as.data.frame(to_box_2023) %>%
-  rownames_to_column("Protein.Group")
-to_box_2023 <- pivot_longer(data = to_box_2023, cols = 2:length(to_box_2023), names_to = "sample_id", values_to = "abundance")
-to_box_2023 <- left_join(to_box_2023, prot2gene)
-to_box_2023 <- left_join(to_box_2023, annot_disc[,c(1,2)])
-
-to_box_2024 <- prot_mat_val[panels3_prots,sample_ids_IKIG_val]
-to_box_2024 <- as.data.frame(t(scale(t(to_box_2024))))
-to_box_2024 <- as.data.frame(to_box_2024) %>%
-  rownames_to_column("Protein.Group")
-to_box_2024 <- pivot_longer(data = to_box_2024, cols = 2:length(to_box_2024), names_to = "sample_id", values_to = "abundance")
-to_box_2024 <- left_join(to_box_2024, prot2gene)
-to_box_2024 <- left_join(to_box_2024, annot_val[,c(1,2)])
-
-to_box_2025 <- prot_mat_exval[panels3_prots,sample_ids_IKIG_exval]
-to_box_2025 <- as.data.frame(t(scale(t(to_box_2025))))
-to_box_2025 <- as.data.frame(to_box_2025) %>%
-  rownames_to_column("Protein.Group")
-to_box_2025 <- pivot_longer(data = to_box_2025, cols = 2:length(to_box_2025), names_to = "sample_id", values_to = "abundance")
-to_box_2025 <- left_join(to_box_2025, prot2gene)
-to_box_2025 <- left_join(to_box_2025, annot_exval[,c(1,2)])
-
-#make df in long format for plotting
-to_box <- rbind(to_box_2023, to_box_2024, to_box_2025)
-
-to_box <- left_join(to_box,p_all)
+#add max abundance_med value for plotting
+to_box <- to_box %>%
+  group_by(Protein.Group, cohort) %>%
+  mutate(max_abundance = max(abundance_med, na.rm = TRUE)) %>%
+  ungroup()
 
 to_box <- to_box %>%
-  mutate(asterisks = case_when(P.Value <= 0.0001 ~ "****",
-                               P.Value <= 0.001 & P.Value > 0.0001 ~ "***",
-                               P.Value <= 0.01 & P.Value > 0.001 ~ "**",
-                               P.Value <= 0.05 & P.Value > 0.01 ~ "*"))
-
-#make a df to save information for the bracket plotting
-max1 <- max(to_box[to_box$Genes == "TACSTD2" & to_box$cohort == "2023",]$abundance, na.rm = T)
-max2 <- max(to_box[to_box$Genes == "SERPINB5" & to_box$cohort == "2023",]$abundance, na.rm = T)
-max3 <- max(to_box[to_box$Genes == "ASS1" & to_box$cohort == "2023",]$abundance, na.rm = T)
-max4 <- max(to_box[to_box$Genes == "GRB2" & to_box$cohort == "2023",]$abundance, na.rm = T)
-
-max5 <- max(to_box[to_box$Genes == "TACSTD2" & to_box$cohort == "2024",]$abundance, na.rm = T)
-max6 <- max(to_box[to_box$Genes == "SERPINB5" & to_box$cohort == "2024",]$abundance, na.rm = T)
-max7 <- max(to_box[to_box$Genes == "ASS1" & to_box$cohort == "2024",]$abundance, na.rm = T)
-max8 <- max(to_box[to_box$Genes == "GRB2" & to_box$cohort == "2024",]$abundance, na.rm = T)
-
-max9 <- max(to_box[to_box$Genes == "TACSTD2" & to_box$cohort == "2025",]$abundance, na.rm = T)
-max10 <- max(to_box[to_box$Genes == "SERPINB5" & to_box$cohort == "2025",]$abundance, na.rm = T)
-max11 <- max(to_box[to_box$Genes == "ASS1" & to_box$cohort == "2025",]$abundance, na.rm = T)
-max12 <- max(to_box[to_box$Genes == "GRB2" & to_box$cohort == "2025",]$abundance, na.rm = T)
+  group_by(Protein.Group) %>%
+  mutate(perc_range = (max(abundance_med, na.rm = TRUE)-min(abundance_med, na.rm = T))*0.1) %>%
+  ungroup()
 
 
-to_box_info <- data.frame(Protein.Group = rep(panels3_prots, 3),
-                          max = c(max1,max2,max3,max4, max5, max6,
-                                  max7, max8, max9, max10, max11, max12),
-                          cohort = c(rep("2023", 4), rep("2024", 4), rep("2025", 4)))
 
-to_box <- left_join(to_box,to_box_info)
+to_box$cohort_name <- factor(to_box$cohort_name,
+                             levels = c("Discovery", "Validation", "External val."))
 
-to_box <- to_box %>%
-  mutate(cohort = gsub("2023", "Discovery", cohort)) %>%
-  mutate(cohort = gsub("2024", "Validation", cohort)) %>%
-  mutate(cohort = gsub("2025", "External val.", cohort))
 
-to_box$cohort <- factor(to_box$cohort, levels = c("Discovery", "Validation", "External val."))
-
-#plot and color by cohort
-ggplot(to_box[to_box$Genes == "TACSTD2",], aes(x = type, y = abundance, fill = type)) +
-  geom_boxplot(aes(fill = type), color = "black", linewidth = 0.5, outlier.size = 0.5,
-               fatten = 1) +  
-  geom_bracket(data = subset(to_box, Genes == "TACSTD2"), vjust = +0.4,
-               xmin = 1, xmax = 2, y.position = to_box$max[to_box$Genes == "TACSTD2"] + 0.6,
-               label = to_box$asterisks[to_box$Genes == "TACSTD2"], size = 0.4, label.size = 4) +
-  facet_wrap(. ~ cohort, scales = "free") +
+#loop for all
+for (prot in panels_top5_prots){
+  gene <- prot2gene[prot2gene$Protein.Group == prot,]$Genes
+  
+  file <- paste0("plots\\Boxplot_maxLFQ_", gene, "_brackets.png")
+  
+ggplot(to_box[to_box$Protein.Group == prot,],
+       aes(x = type, y = abundance_med, fill = type)) +
+  #geom_line(aes(group = patient_id), color = "grey20") +
+  geom_boxplot(outliers = FALSE) +
+  geom_bracket(data = subset(to_box, Protein.Group == prot), vjust = 0,
+               xmin = 1, xmax = 2,
+               y.position = to_box$max_abundance[to_box$Protein.Group == prot] +
+                 to_box$perc_range[to_box$Protein.Group == prot],
+               label = to_box$IKvIG_symbol[to_box$Protein.Group == prot], size = 0.4, label.size = 3) +
+  geom_bracket(data = subset(to_box, Protein.Group == prot), vjust = 0,
+               xmin = 2, xmax = 3, 
+               y.position = to_box$max_abundance[to_box$Protein.Group == prot] +
+                 to_box$perc_range[to_box$Protein.Group == prot],
+               label = to_box$IKvZG_symbol[to_box$Protein.Group == prot], size = 0.4, label.size = 3) +
+  geom_beeswarm(cex = 3, size = 0.5) +
+  ylim(min(to_box[to_box$Protein.Group == prot,"abundance_med"], na.rm = T)-
+         0.05*max(to_box$perc_range[to_box$Protein.Group == prot]),
+       max(to_box[to_box$Protein.Group == prot,"abundance_med"], na.rm = T)+
+         1.5*max(to_box$perc_range[to_box$Protein.Group == prot])) +
+  facet_wrap(. ~ cohort_name) +
+  labs(x = "", y = "Log2 intensity",
+       title = to_box[to_box$Protein.Group == prot,]$Genes) +
+  scale_fill_manual(values = new_colors$values, labels = new_colors$labels) +
   theme_manuscript +
-  theme(
-    plot.title = element_text(size = 10, color = "black", face = "bold", hjust = 0.5),
-    strip.text = element_text(size = 10, color = "black", face = "bold"),
-    axis.text = element_blank(),
-    axis.ticks = element_blank()
-  ) +
-  ylim(-3.6,3.7) +
-  labs(x = "", y = "Log2 abundance", title = "TACSTD2") +
-  scale_fill_manual(values = new_colors$values)
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        legend.position = "right",
+        plot.title = element_text(size = 10, color = "black", face = "bold", hjust = 0.5))
+  
+ggsave(file, units = "cm", width = 14, height = 8)
+}
 
 
-ggplot(to_box[to_box$Genes == "SERPINB5",], aes(x = type, y = abundance, fill = type)) +
-  geom_boxplot(aes(fill = type), color = "black", linewidth = 0.5, outlier.size = 0.5,
-               fatten = 1) +  
-  geom_bracket(data = subset(to_box, Genes == "SERPINB5"), vjust = +0.4,
-               xmin = 1, xmax = 2, y.position = to_box$max[to_box$Genes == "SERPINB5"] + 0.6,
-               label = to_box$asterisks[to_box$Genes == "SERPINB5"], size = 0.4, label.size = 4) +
-  facet_wrap(. ~ cohort, scales = "free") +
-  theme_manuscript +
-  theme(
-    plot.title = element_text(size = 10, color = "black", face = "bold", hjust = 0.5),
-    strip.text = element_text(size = 10, color = "black", face = "bold"),
-    axis.text = element_blank(),
-    axis.ticks = element_blank()
-  ) +
-  ylim(-3.8,2.5) +
-  labs(x = "", y = "Log2 abundance", title = "SERPINB5") +
-  scale_fill_manual(values = new_colors$values)
 
-ggplot(to_box[to_box$Genes == "ASS1",], aes(x = type, y = abundance, fill = type)) +
-  geom_boxplot(aes(fill = type), color = "black", linewidth = 0.5, outlier.size = 0.5,
-               fatten = 1) +  
-  geom_bracket(data = subset(to_box, Genes == "ASS1"), vjust = +0.4,
-               xmin = 1, xmax = 2, y.position = to_box$max[to_box$Genes == "ASS1"] + 0.6,
-               label = to_box$asterisks[to_box$Genes == "ASS1"], size = 0.4, label.size = 4) +
-  facet_wrap(. ~ cohort, scales = "free") +
-  theme_manuscript +
-  theme(
-    plot.title = element_text(size = 10, color = "black", face = "bold", hjust = 0.5),
-    strip.text = element_text(size = 10, color = "black", face = "bold"),
-    axis.text = element_blank(),
-    axis.ticks = element_blank()
-  ) +
-  ylim(-4,3.7) +
-  labs(x = "", y = "Log2 abundance", title = "ASS1") +
-  scale_fill_manual(values = new_colors$values)
-
-ggplot(to_box[to_box$Genes == "GRB2",], aes(x = type, y = abundance, fill = type)) +
-  geom_boxplot(aes(fill = type), color = "black", linewidth = 0.5, outlier.size = 0.5,
-               fatten = 1) +  
-  geom_bracket(data = subset(to_box, Genes == "GRB2"), vjust = +0.4,
-               xmin = 1, xmax = 2, y.position = to_box$max[to_box$Genes == "GRB2"] + 0.6,
-               label = to_box$asterisks[to_box$Genes == "GRB2"], size = 0.4, label.size = 4) +
-  facet_wrap(. ~ cohort, scales = "free") +
-  theme_manuscript +
-  theme(
-    plot.title = element_text(size = 10, color = "black", face = "bold", hjust = 0.5),
-    strip.text = element_text(size = 10, color = "black", face = "bold"),
-    axis.text = element_blank(),
-    axis.ticks = element_blank()
-  ) +
-  ylim(-2.8,3.3) +
-  labs(x = "", y = "Log2 abundance", title = "GRB2") +
-  scale_fill_manual(values = new_colors$values)
 ```
+#distributions from permutation testing of final top5 panels
+```{r}
+#cohort1
+to_dist <- auc_permut1[,panels_top5]
 
+to_dist <- pivot_longer(to_dist, cols = 1:5, names_to = "comb", values_to = "auc_permut")
+
+to_dist <- left_join(to_dist, results_df[results_df$comb %in% panels_top5,])
+
+to_dist <- to_dist %>%
+  mutate(panel_name = paste(gene2, gene1, sep = " + ")) %>%
+  mutate(p_val_label = ifelse(p_val < 0.001, 
+                              "(p < 0.001)", 
+                              paste0("(p = ", sprintf("%.3f", p_val), ")")))
+
+ggplot(to_dist) +
+  geom_histogram(aes(x = auc_permut), binwidth = 0.01, fill = "grey60") +
+  geom_vline(aes(xintercept  = auc), color = "#e39a34", linetype = "dashed", size = 1) +
+  geom_text(aes(x = 0, y = 500, fontface = "bold",
+                label = paste0("Score on original data:\nAUC = ", sprintf("%.2f", auc),
+                               "\n", p_val_label)),
+            color = "#e39a34", hjust = 0, size = 4) +
+  labs(x = "ROC-AUC", y = "Count") + 
+  facet_wrap(. ~ panel_name, ncol = 5) +
+  scale_y_continuous(limits = c(0,600), breaks = c(0,250,500)) +
+  theme_manuscript +
+  scale_x_continuous(limits = c(0,1.01), breaks = c(0, 0.5, 1)) 
+
+#cohort2
+to_dist <- auc_permut2[,panels_top5]
+
+to_dist <- pivot_longer(to_dist, cols = 1:5, names_to = "comb", values_to = "auc_permut")
+
+to_dist <- left_join(to_dist, results_df2[results_df2$comb %in% panels_top5,])
+
+to_dist <- to_dist %>%
+  mutate(panel_name = paste(gene2, gene1, sep = " + ")) %>%
+  mutate(p_val_label = ifelse(p_val < 0.001, 
+                              "(p < 0.001)", 
+                              paste0("(p = ", sprintf("%.3f", p_val), ")")))
+
+ggplot(to_dist) +
+  geom_histogram(aes(x = auc_permut), binwidth = 0.01, fill = "grey60") +
+  geom_vline(aes(xintercept  = auc), color = "#31586d", linetype = "dashed", size = 1) +
+  geom_text(aes(x = 0, y = 520, fontface = "bold",
+                label = paste0("Score on original data:\nAUC = ", sprintf("%.2f", auc),
+                               "\n", p_val_label)),
+            color = "#31586d", hjust = 0, size = 4) +
+  labs(x = "ROC-AUC", y = "Count") + 
+  facet_wrap(. ~ panel_name, ncol = 5) +
+  scale_y_continuous(limits = c(0,620), breaks = c(0,250,500)) +
+  theme_manuscript +
+  scale_x_continuous(limits = c(0,1.01), breaks = c(0, 0.5, 1)) 
+
+#cohort3
+to_dist <- auc_permut3[,panels_top5]
+
+to_dist <- pivot_longer(to_dist, cols = 1:5, names_to = "comb", values_to = "auc_permut")
+
+to_dist <- left_join(to_dist, results_df3[results_df3$comb %in% panels_top5,])
+
+to_dist <- to_dist %>%
+  mutate(panel_name = paste(gene2, gene1, sep = " + ")) %>%
+  mutate(p_val_label = ifelse(p_val < 0.001, 
+                              "(p < 0.001)", 
+                              paste0("(p = ", sprintf("%.3f", p_val), ")")))
+
+ggplot(to_dist) +
+  geom_histogram(aes(x = auc_permut), binwidth = 0.01, fill = "grey60") +
+  geom_vline(aes(xintercept  = auc), color = "seagreen", linetype = "dashed", size = 1) +
+  geom_text(aes(x = 0, y = 520, fontface = "bold",
+                label = paste0("Score on original data:\nAUC = ", sprintf("%.2f", auc),
+                               "\n", p_val_label)),
+            color = "seagreen", hjust = 0, size = 4) +
+  labs(x = "ROC-AUC", y = "Count") + 
+  facet_wrap(. ~ panel_name, ncol = 5) +
+  scale_y_continuous(limits = c(0,620), breaks = c(0,250,500)) +
+  theme_manuscript +
+  scale_x_continuous(limits = c(0,1.01), breaks = c(0, 0.5, 1))  
+
+```
+#PR curves of final top5 panels
+```{r}
+pr_list1 <- readRDS("files\\pr_list_cohort1.RDS")
+pr_list2 <- readRDS("files\\pr_list_cohort2.RDS")
+pr_list3 <- readRDS("files\\pr_list_cohort3.RDS")
+
+pr_list1 <- pr_list1[names(pr_list1) %in% panels_top5]
+pr_list2 <- pr_list2[names(pr_list2) %in% panels_top5]
+pr_list3 <- pr_list3[names(pr_list3) %in% panels_top5]
+
+#cohort1
+pr_df1 <- list()
+
+for (comb in names(pr_list1)){
+
+  pr_data <- as.data.frame(pr_list1[[comb]][["curve"]])
+  
+  pr_data$auc.davis.goadrich <- pr_list1[[comb]][["auc.davis.goadrich"]]
+  
+  pr_data$panel <- comb
+    
+  pr_df1[[comb]] <- pr_data
+}
+
+pr_df1 <- do.call(rbind, pr_df1)
+pr_df1 <- pr_df1 %>%
+  mutate(cohort = "cohort1")
+
+#cohort2
+pr_df2 <- list()
+
+for (comb in names(pr_list2)){
+
+  pr_data <- as.data.frame(pr_list2[[comb]][["curve"]])
+  
+  pr_data$auc.davis.goadrich <- pr_list2[[comb]][["auc.davis.goadrich"]]
+  
+  pr_data$panel <- comb
+    
+  pr_df2[[comb]] <- pr_data
+}
+
+pr_df2 <- do.call(rbind, pr_df2)
+pr_df2 <- pr_df2 %>%
+  mutate(cohort = "cohort2")
+
+#cohort3
+pr_df3 <- list()
+
+for (comb in names(pr_list3)){
+
+  pr_data <- as.data.frame(pr_list3[[comb]][["curve"]])
+  
+  pr_data$auc.davis.goadrich <- pr_list3[[comb]][["auc.davis.goadrich"]]
+  
+  pr_data$panel <- comb
+    
+  pr_df3[[comb]] <- pr_data
+}
+
+pr_df3 <- do.call(rbind, pr_df3)
+pr_df3 <- pr_df3 %>%
+  mutate(cohort = "cohort3")
+
+#join all
+pr_df_joint <- rbind(pr_df1, pr_df2, pr_df3)
+
+pr_df_joint <- left_join(pr_df_joint, panels_comp_best, by = c("panel" = "comb"))
+
+colnames(pr_df_joint)[1:3] <- c("Recall", "Precision", "Threshold")
+
+ggplot(pr_df_joint) +
+  geom_path(aes(x = Recall, y = Precision, color = cohort)) +
+  geom_text(data = pr_df_joint %>% filter(cohort == "cohort1"),
+            aes(x = 0.25, y = 0.40, label = paste("AUC =", sprintf("%.2f", auc.davis.goadrich)),
+                fontface = "bold"), color = "#e39a34", size = 4) +
+  geom_text(data = pr_df_joint %>% filter(cohort == "cohort2"),
+            aes(x = 0.25, y = 0.25, label = paste("AUC =", sprintf("%.2f", auc.davis.goadrich)), 
+                fontface = "bold"), color = "#31586d", size = 4) +
+  geom_text(data = pr_df_joint %>% filter(cohort == "cohort3"),
+            aes(x = 0.25, y = 0.10, label = paste("AUC =", sprintf("%.2f", auc.davis.goadrich)), 
+                fontface = "bold"), color = "seagreen", size = 4) +
+  facet_wrap(vars(panel_name), scales = "fixed", ncol = 5) +
+  labs(x = "Recall",
+       y = "Precision",
+       color = "") +
+  scale_x_continuous(limits = c(0,1), breaks = c(0, 0.5, 1)) +
+  scale_y_continuous(limits = c(0,1), breaks = c(0, 0.5, 1)) +
+  theme_manuscript +
+  theme(strip.text = element_text(size = 10, color = "black", face = "bold"),
+        legend.title = element_text(size = 10, color = "black"),
+        legend.position = "right") +
+  scale_color_manual(values = c("cohort1" = "#e39a34", "cohort2" = "#31586d", "cohort3" = "seagreen"),
+                     labels = c("cohort1" = "Discovery cohort", "cohort2" = "Validation cohort",
+                                "cohort3" = "External validation cohort"))
+
+```
+#ranked plots of predicted class probabilities
+```{r}
+pred_df_all <- data.frame()
+
+#cohort1
+params_list <- readRDS("files\\params_list_cohort1.RDS")
+
+for (comb_name in panels_comp_best$comb) {
+  comb <- unlist(str_split(comb_name, pattern = ","))
+  
+  gene1 <- panels_comp_best[panels_comp_best$comb == comb_name,"gene1"]
+  gene2 <- panels_comp_best[panels_comp_best$comb == comb_name,"gene2"]
+
+  panel_name <- paste(gene2, gene1, sep = " + ")
+  
+  comb_mat <- prep_df(model_mat, comb)
+  
+  training <- comb_mat[training_ids,]
+  testing <- comb_mat[testing_ids,]
+
+  params <- params_list[[comb_name]]
+  
+  xgb_model <- train_xgboost_model(training, params)
+
+  dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
+
+  pred_probs <- predict(xgb_model, dtest)
+
+  pred_df <- data.frame(sample_id = rownames(testing), 
+                        panel = comb_name,
+                        panel_name = panel_name,
+                        probs = pred_probs)
+  
+  pred_df <- pred_df %>%
+    arrange(desc(-probs)) %>%
+    mutate(rank = row_number())
+  
+  pred_df_all <- rbind(pred_df_all, pred_df)
+}
+
+#cohort2
+params_list <- readRDS("files\\params_list_cohort2.RDS")
+
+for (comb_name in panels_comp_best$comb) {
+  comb <- unlist(str_split(comb_name, pattern = ","))
+  
+  gene1 <- panels_comp_best[panels_comp_best$comb == comb_name,"gene1"]
+  gene2 <- panels_comp_best[panels_comp_best$comb == comb_name,"gene2"]
+
+  panel_name <- paste(gene2, gene1, sep = " + ")
+  
+  comb_mat <- prep_df(model_mat2, comb)
+  
+  training <- comb_mat[training_ids2,]
+  testing <- comb_mat[testing_ids2,]
+
+  params <- params_list[[comb_name]]
+  
+  xgb_model <- train_xgboost_model(training, params)
+
+  dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
+
+  pred_probs <- predict(xgb_model, dtest)
+
+  pred_df <- data.frame(sample_id = rownames(testing), 
+                        panel = comb_name,
+                        panel_name = panel_name,
+                        probs = pred_probs)
+  
+  pred_df <- pred_df %>%
+    arrange(desc(-probs)) %>%
+    mutate(rank = row_number())
+  
+  pred_df_all <- rbind(pred_df_all, pred_df)
+}
+
+#cohort3
+params_list <- readRDS("files\\params_list_cohort3.RDS")
+
+for (comb_name in panels_comp_best$comb) {
+  comb <- unlist(str_split(comb_name, pattern = ","))
+  
+  gene1 <- panels_comp_best[panels_comp_best$comb == comb_name,"gene1"]
+  gene2 <- panels_comp_best[panels_comp_best$comb == comb_name,"gene2"]
+
+  panel_name <- paste(gene2, gene1, sep = " + ")
+  
+  comb_mat <- prep_df(model_mat3, comb)
+  
+  training <- comb_mat[training_ids3,]
+  testing <- comb_mat[testing_ids3,]
+
+  params <- params_list[[comb_name]]
+  
+  xgb_model <- train_xgboost_model(training, params)
+
+  dtest <- xgb.DMatrix(data = as.matrix(testing[, -ncol(testing)]))
+
+  pred_probs <- predict(xgb_model, dtest)
+
+  pred_df <- data.frame(sample_id = rownames(testing), 
+                        panel = comb_name,
+                        panel_name = panel_name,
+                        probs = pred_probs)
+  
+  pred_df <- pred_df %>%
+    arrange(desc(-probs)) %>%
+    mutate(rank = row_number())
+  
+  pred_df_all <- rbind(pred_df_all, pred_df)
+}
+
+annot_joined <- annot_disc[,1:2] %>% mutate(cohort = "1")
+annot_joined <- rbind(annot_joined, 
+                      annot_val[,1:2] %>% mutate(cohort = "2"))
+annot_joined <- rbind(annot_joined, 
+                      annot_exval[,1:2] %>% mutate(cohort = "3"))
+
+
+pred_df_all <- left_join(pred_df_all, annot_joined)
+
+#rank for each panel across all three cohorts
+pred_df_all <- pred_df_all %>%
+  group_by(panel_name) %>%
+  arrange(probs, .by_group = TRUE) %>%
+  mutate(rank_panel = row_number()) %>%
+  ungroup()
+
+pred_df_all$cohort <- as.character(pred_df_all$cohort)
+pred_df_all <- pred_df_all %>%
+  mutate(cohort_name = case_when(cohort == "1" ~ "Discovery cohort",
+                                 cohort == "2" ~ "Validation cohort",
+                                 cohort == "3" ~ "External validation cohort"))
+
+pred_df_all$cohort_name <- factor(pred_df_all$cohort_name,
+                                  levels = c("Discovery cohort", "Validation cohort", "External validation cohort"))
+
+ggplot(pred_df_all) +
+  geom_point(aes(x = rank_panel, y = probs, color = type, shape = cohort_name), size = 1) +
+  facet_wrap(. ~ panel_name, ncol = 5) +
+    scale_y_continuous(limits = c(0, 1), breaks = c(0, 0.5, 1)) +
+    #scale_y_continuous(n.breaks = 4) +
+    labs(x = "Rank", y = "Predicted probability") +
+    theme_manuscript +
+    theme(axis.title.y = element_text(size = 10, color = "black", face = "bold", margin = margin(r = 2)),
+          plot.title = element_text(size = 10, color = "black", face = "bold", hjust = 0.5),
+          legend.position = "right") +
+    scale_color_manual(values = new_colors$values, labels = new_colors$labels)
+
+
+```
