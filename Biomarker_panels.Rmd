@@ -1617,15 +1617,18 @@ to_dist <- to_dist %>%
   mutate(panel_name = paste(gene2, gene1, sep = " + ")) %>%
   mutate(p_val_label = ifelse(p_val < 0.001, 
                               "(p < 0.001)", 
-                              paste0("(p = ", sprintf("%.3f", p_val), ")")))
+                              paste0("(p = ", sprintf("%.3f", p_val), ")"))) %>%
+  mutate(adj_p_val_label = ifelse(p_val_adj < 0.001, 
+                              "adj. p < 0.001", 
+                              paste0("adj. p = ", sprintf("%.3f", p_val_adj))))
 
 ggplot(to_dist) +
   geom_histogram(aes(x = auc_permut), binwidth = 0.01, fill = "grey60") +
   geom_vline(aes(xintercept  = auc), color = "#e39a34", linetype = "dashed", size = 1) +
-  geom_text(aes(x = 0, y = 500, fontface = "bold",
+  geom_text(aes(x = 0, y = 480, fontface = "bold",
                 label = paste0("Score on original data:\nAUC = ", sprintf("%.2f", auc),
-                               "\n", p_val_label)),
-            color = "#e39a34", hjust = 0, size = 4) +
+                               "\n", p_val_label, "\n", adj_p_val_label)),
+            color = "#e39a34", hjust = 0, size = 3.5) +
   labs(x = "ROC-AUC", y = "Count") + 
   facet_wrap(. ~ panel_name, ncol = 5) +
   scale_y_continuous(limits = c(0,600), breaks = c(0,250,500)) +
@@ -1643,15 +1646,18 @@ to_dist <- to_dist %>%
   mutate(panel_name = paste(gene2, gene1, sep = " + ")) %>%
   mutate(p_val_label = ifelse(p_val < 0.001, 
                               "(p < 0.001)", 
-                              paste0("(p = ", sprintf("%.3f", p_val), ")")))
+                              paste0("(p = ", sprintf("%.3f", p_val), ")"))) %>%
+  mutate(adj_p_val_label = ifelse(p_val_adj < 0.001, 
+                              "adj. p < 0.001", 
+                              paste0("adj. p = ", sprintf("%.3f", p_val_adj))))
 
 ggplot(to_dist) +
   geom_histogram(aes(x = auc_permut), binwidth = 0.01, fill = "grey60") +
   geom_vline(aes(xintercept  = auc), color = "#31586d", linetype = "dashed", size = 1) +
-  geom_text(aes(x = 0, y = 520, fontface = "bold",
+  geom_text(aes(x = 0, y = 480, fontface = "bold",
                 label = paste0("Score on original data:\nAUC = ", sprintf("%.2f", auc),
-                               "\n", p_val_label)),
-            color = "#31586d", hjust = 0, size = 4) +
+                               "\n", p_val_label, "\n", adj_p_val_label)),
+            color = "#31586d", hjust = 0, size = 3.5) +
   labs(x = "ROC-AUC", y = "Count") + 
   facet_wrap(. ~ panel_name, ncol = 5) +
   scale_y_continuous(limits = c(0,620), breaks = c(0,250,500)) +
@@ -1669,15 +1675,18 @@ to_dist <- to_dist %>%
   mutate(panel_name = paste(gene2, gene1, sep = " + ")) %>%
   mutate(p_val_label = ifelse(p_val < 0.001, 
                               "(p < 0.001)", 
-                              paste0("(p = ", sprintf("%.3f", p_val), ")")))
+                              paste0("(p = ", sprintf("%.3f", p_val), ")"))) %>%
+  mutate(adj_p_val_label = ifelse(p_val_adj < 0.001, 
+                              "adj. p < 0.001", 
+                              paste0("adj. p = ", sprintf("%.3f", p_val_adj))))
 
 ggplot(to_dist) +
   geom_histogram(aes(x = auc_permut), binwidth = 0.01, fill = "grey60") +
   geom_vline(aes(xintercept  = auc), color = "seagreen", linetype = "dashed", size = 1) +
-  geom_text(aes(x = 0, y = 520, fontface = "bold",
+  geom_text(aes(x = 0, y = 480, fontface = "bold",
                 label = paste0("Score on original data:\nAUC = ", sprintf("%.2f", auc),
-                               "\n", p_val_label)),
-            color = "seagreen", hjust = 0, size = 4) +
+                               "\n", p_val_label, "\n", adj_p_val_label)),
+            color = "seagreen", hjust = 0, size = 3.5) +
   labs(x = "ROC-AUC", y = "Count") + 
   facet_wrap(. ~ panel_name, ncol = 5) +
   scale_y_continuous(limits = c(0,620), breaks = c(0,250,500)) +
